@@ -157,16 +157,32 @@ function Get-NodeVersion {
   try { return [version]((& node -p 'process.versions.node') -replace '[^0-9.]', '') } catch { return $null }
 }
 
+function Get-Npm {
+  # The npm launcher to call: npm.cmd from a Node.js install, or npm.exe from
+  # a version manager's shim folder (nvm-windows 2 puts only npm.exe on PATH).
+  # Never npm.ps1, which a Restricted execution policy blocks even though this
+  # script itself runs fine via iex, and never the extensionless sh script.
+  $found = Get-Command 'npm' -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in '.cmd', '.exe' } |
+    Select-Object -First 1
+  if ($found) { return $found.Source }
+  return $null
+}
+
 $nodeVersion = Get-NodeVersion
-if (-not $nodeVersion -or -not (Test-Command 'npm.cmd')) {
+$npm = Get-Npm
+if (-not $nodeVersion -or -not $npm) {
   Request-Install 'Node.js' 'OpenJS.NodeJS.LTS' 'Node.js (18 or newer) and npm are needed and were not found.' 'https://nodejs.org'
   $nodeVersion = Get-NodeVersion
+  $npm = Get-Npm
 }
 if (-not $nodeVersion -or $nodeVersion.Major -lt 18) {
   Request-Install 'Node.js' 'OpenJS.NodeJS.LTS' "Node.js $nodeVersion is too old; 18 or newer is needed." 'https://nodejs.org'
   $nodeVersion = Get-NodeVersion
+  $npm = Get-Npm
   if (-not $nodeVersion -or $nodeVersion.Major -lt 18) { Stop-Install 'Node.js 18 or newer is still not available on PATH.' }
 }
+if (-not $npm) { Stop-Install 'npm is still not available on PATH.' }
 if ($nodeVersion -lt [version]'22.5.0') {
   Write-Step "Note: Node.js $nodeVersion syncs configuration fine; session sync needs 22.5 or newer."
 }
@@ -178,15 +194,15 @@ if (-not (Test-Command 'git')) {
 # --- Install ---
 
 Write-Step "Installing $Package ..."
-# npm.cmd, not npm: plain `npm` resolves to npm.ps1, which a Restricted
-# execution policy blocks even though this script itself runs fine via iex.
-& npm.cmd install -g $Package
+& $npm install -g $Package
 if ($LASTEXITCODE -ne 0) { Stop-Install 'npm install -g failed.' }
 
-$prefix = (& npm.cmd prefix -g).Trim()
+$prefix = (& $npm prefix -g).Trim()
 $bin = Join-Path $prefix 'opencode-sync.cmd'
 if (-not (Test-Path -LiteralPath $bin)) {
-  $found = Get-Command 'opencode-sync.cmd' -ErrorAction SilentlyContinue
+  $found = Get-Command 'opencode-sync' -CommandType Application -All -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in '.cmd', '.exe' } |
+    Select-Object -First 1
   if ($found) { $bin = $found.Source } else { Stop-Install "opencode-sync was installed but cannot be found. Add $prefix to PATH." }
 }
 

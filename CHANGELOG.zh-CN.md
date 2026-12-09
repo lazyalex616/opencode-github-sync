@@ -2,6 +2,14 @@
 
 [English](./CHANGELOG.md)
 
+## 3.4.1
+
+### 修复
+- **`install.ps1` 能认出用 nvm-windows 2 装的 Node.js 了（#17）。** `scoop install nvm` 装的是 nvm-windows 2，它把 `npm` 以 `npm.exe` 的形式放在自己的 shim 文件夹里，PATH 上没有 `npm.cmd`。安装脚本以前只找 `npm.cmd`，于是报告找不到 Node.js，还提出用 winget 再装一遍。现在所有 npm 调用都用 PATH 上第一个 `npm.cmd` 或 `npm.exe`，仍然不会用会被 Restricted 执行策略拦下的 `npm.ps1`。CI 新增一项：先用 scoop 和 nvm-windows 装好 Node.js，再跑安装脚本。
+
+### 贡献者
+- @abrown28：报告 #17
+
 ## 3.4.0
 
 ### 新增
