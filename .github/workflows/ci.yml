@@ -185,6 +185,81 @@ jobs:
                    ! crontab -l 2>/dev/null | grep -q "opencode-github-sync autosync" ;;
           esac
 
+  installer-nvm:
+    # Issue #17: Node.js from nvm-windows 2, installed through scoop as in the
+    # report. Its shim mode puts npm on PATH as npm.exe with no npm.cmd beside
+    # it. The runner's own Node.js is removed from PATH first, so the installer
+    # can only find the nvm one.
+    name: installer · windows · nvm-windows (scoop)
+    runs-on: windows-latest
+    needs: check
+    env:
+      OPENCODE_SYNC_NO_GH: "1"
+      OPENCODE_SYNC_NO_STAGGER: "1"
+      OPENCODE_SYNC_LANG: en
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build and pack the checkout
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+          npm pack
+          $pkg = (Get-Item opencode-github-sync-*.tgz).FullName
+          "PKG=$pkg" >> $env:GITHUB_ENV
+
+      - name: Install scoop, nvm and the LTS Node.js, then run install.ps1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Remove-NodeFromPath {
+            $env:Path = (@($env:Path -split ';' | Where-Object {
+              $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'node.exe')) -and
+                -not (Test-Path -LiteralPath (Join-Path $_ 'npm.cmd'))
+            }) -join ';')
+          }
+          Remove-NodeFromPath
+          if (Get-Command node -ErrorAction SilentlyContinue) { throw 'the runner Node.js is still on PATH' }
+
+          # The user PATH and NVM_HOME that scoop and nvm write to the registry,
+          # picked up the way a new terminal would.
+          function Add-UserEnvironment {
+            $env:NVM_HOME = [Environment]::GetEnvironmentVariable('NVM_HOME', 'User')
+            $user = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
+            $env:Path = (@($user + ($env:Path -split ';')) | Where-Object { $_ } | Select-Object -Unique) -join ';'
+          }
+
+          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          scoop install nvm
+          Add-UserEnvironment
+          nvm version
+          nvm install lts
+          nvm use lts
+          Add-UserEnvironment
+
+          Get-Command node, npm -All -ErrorAction SilentlyContinue | Format-Table CommandType, Source -AutoSize | Out-String -Width 200
+          node --version
+
+          $base = Join-Path $env:RUNNER_TEMP 'ogs'
+          New-Item -ItemType Directory -Force "$base\home", "$base\config" | Out-Null
+          $env:SYNC_CONFIG_ROOT = "$base\config"
+          $env:SYNC_DATA_ROOT = "$base\data"
+          $env:SYNC_STATE_ROOT = "$base\state"
+          $env:SYNC_AGENTS_ROOT = "$base\agents\skills"
+          $env:SYNC_CACHE_ROOT = "$base\cache"
+          $env:SYNC_HOME = "$base\home"
+          # -NonInteractive: if the installer wrongly decides Node.js is
+          # missing, its install prompt fails instead of waiting for input.
+          pwsh -NoProfile -NonInteractive -File ./install.ps1 -Mode cli -Package $env:PKG
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited with $LASTEXITCODE" }
+
   shellcheck:
     name: shellcheck install.sh
     runs-on: ubuntu-latest

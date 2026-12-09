@@ -2,6 +2,14 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 3.4.1
+
+### Fixed
+- **`install.ps1` finds Node.js installed through nvm-windows 2 (#17).** nvm-windows 2, which `scoop install nvm` installs, puts `npm` on PATH as `npm.exe` in its shim folder, with no `npm.cmd`. The installer only looked for `npm.cmd`, so it reported Node.js as missing and offered to install it with winget. It now uses the first `npm.cmd` or `npm.exe` on PATH for every npm call, and still never `npm.ps1`, which a Restricted execution policy blocks. A CI job now installs Node.js through scoop and nvm-windows and runs the installer against it.
+
+### Contributors
+- @abrown28 — reported #17
+
 ## 3.4.0
 
 ### Added
