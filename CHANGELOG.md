@@ -2,9 +2,9 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
-## 4.0.0-beta.1
+## 4.0.0
 
-Preview release, published under the npm tag `next`. `npm install -g opencode-github-sync` still installs 3.4; try this one with `npm install -g opencode-github-sync@next`. Implements the full proposal of #14.
+Implements the full proposal of #14. The first run upgrades a 3.x machine on its own (see **Upgrading** below); 3.4 and 4.0 machines can share one repository while you upgrade them one by one.
 
 ### Changed
 - **`~/.config/opencode` is no longer a git repository.** The working copy moves to `~/.config/opencode-sync/repo`, a folder the tool owns. Before each sync the listed config files are copied in; after git has brought in other machines' work, the result is copied back. A live file is only replaced if nobody edited it since it was read; a local edit made in between is kept and shared on the next push.
@@ -18,11 +18,20 @@ Preview release, published under the npm tag `next`. `npm install -g opencode-gi
 
 ### Upgrading
 - Automatic on the first run: `.git` and the mirror folders are renamed into `~/.config/opencode-sync/repo`, the settings and overrides are copied into the tool's home, and the old 3.x files go to the recovery folder. If the repository shared a root file or folder the default manifest does not list, a manifest that keeps sharing it is written. OpenCode's own files are not touched, and any failure undoes the move.
+- A 3.x machine with auto-update switched on moves to 4.0 by itself on its next daily check; others upgrade with `npm install -g opencode-github-sync@latest`.
 - 3.4 and 4.0 machines can share one repository while you upgrade; the repository format is unchanged.
-- Going back: see **Upgrading to 4.0 (preview)** in the README.
+- Going back: see **Upgrading to 4.0** in the README.
 
 ### Contributors
 - @Ivony — proposed the restructure in #14
+
+## 3.4.1
+
+### Fixed
+- **`install.ps1` finds Node.js installed through nvm-windows 2 (#17).** nvm-windows 2, which `scoop install nvm` installs, puts `npm` on PATH as `npm.exe` in its shim folder, with no `npm.cmd`. The installer only looked for `npm.cmd`, so it reported Node.js as missing and offered to install it with winget. It now uses the first `npm.cmd` or `npm.exe` on PATH for every npm call, and still never `npm.ps1`, which a Restricted execution policy blocks. A CI job now installs Node.js through scoop and nvm-windows and runs the installer against it.
+
+### Contributors
+- @abrown28 — reported #17
 
 ## 3.4.0
 

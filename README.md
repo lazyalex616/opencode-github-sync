@@ -32,14 +32,6 @@
 
 ---
 
-> **4.0 preview (`4.0.0-beta.x`, npm tag `next`).** This README describes 4.0,
-> which moves the git working copy out of `~/.config/opencode` and syncs only
-> the files a manifest lists. It is a preview for testing. The stable release
-> is 3.4 (`npm install -g opencode-github-sync`); its README is on the
-> [`main` branch](https://github.com/lazyalex616/opencode-github-sync/tree/main).
-> To try 4.0: `npm install -g opencode-github-sync@next`. See
-> [Upgrading to 4.0](#upgrading-to-40-preview) for what changes and how to go back.
-
 You use OpenCode on more than one computer, and every machine drifts: a new
 agent here, an MCP server there, a skill you installed on the laptop and forgot
 on the desktop.
@@ -57,6 +49,14 @@ and both can share the same repository.
 - Settings that belong to one machine stay on that machine.
 - Nothing is overwritten without a copy kept first, and a broken sync can be
   repaired from the command line even when OpenCode will not start.
+
+> **New in 4.0.** `~/.config/opencode` is no longer a git repository: the tool
+> keeps its working copy in `~/.config/opencode-sync/repo` and syncs only the
+> files the [manifest](#manifest) lists, so a stray script or a file a new
+> OpenCode release writes stays on its machine until you share it. Its own
+> settings moved to `~/.config/opencode-sync/` as well. A 3.x machine upgrades
+> itself on the first run; see [Upgrading to 4.0](#upgrading-to-40) for what
+> moves and how to go back.
 
 ## Contents
 
@@ -712,10 +712,10 @@ The files it replaces go to the recovery folder first.
 
 ## Upgrading
 
-### Upgrading to 4.0 (preview)
+### Upgrading to 4.0
 
 ```bash
-npm install -g opencode-github-sync@next
+npm install -g opencode-github-sync@latest
 ```
 
 The first command you run (or OpenCode starting with the plugin) upgrades the
@@ -738,7 +738,7 @@ machine once, automatically:
 the repository format is the same. A 3.4 machine receives the manifest as an
 ordinary file and ignores it.
 
-**Going back to 3.4.** `npm install -g opencode-github-sync@latest`, then move
+**Going back to 3.4.** `npm install -g opencode-github-sync@3.4.1`, then move
 `~/.config/opencode-sync/repo/.git` back to `~/.config/opencode/.git` and copy
 `~/.config/opencode-sync/machine.jsonc` to
 `~/.config/opencode/opencode-sync.jsonc` (and `overrides.jsonc` to

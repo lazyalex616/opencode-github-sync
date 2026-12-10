@@ -32,8 +32,6 @@
 
 ---
 
-> **4.0 预览版（`4.0.0-beta.x`，npm 标签 `next`）。** 这份 README 讲的是 4.0：git 工作副本搬出了 `~/.config/opencode`，并且只同步清单里列出的文件。它是给人试用的预览版。稳定版是 3.4（`npm install -g opencode-github-sync`），它的说明在 [`main` 分支](https://github.com/lazyalex616/opencode-github-sync/tree/main)。想试 4.0：`npm install -g opencode-github-sync@next`。改了什么、怎么退回，见[升级到 4.0（预览版）](#升级到-40预览版)。
-
 你在好几台电脑上用 OpenCode，每台都会慢慢变得不一样：这台加了个智能体，那台多了个 MCP 服务器，笔记本上装的技能台式机上又忘了装。
 
 **opencode-github-sync** 借助一个 GitHub 私有仓库，让所有电脑保持同一套配置。想手动同步就手动，也可以让每天用的电脑在后台自己同步。OpenCode 1 和 OpenCode 2 都支持，两种版本的电脑还能共用同一个仓库。
@@ -44,6 +42,8 @@
 - 可选：登录凭据和最近的对话也一起同步。
 - 只属于某台电脑的设置，留在那台电脑上。
 - 覆盖任何东西之前都会先留一份副本；同步出了问题导致 OpenCode 启动不了，也能用命令行修好。
+
+> **4.0 的新变化。** `~/.config/opencode` 不再是 git 仓库：工具把工作副本放在 `~/.config/opencode-sync/repo`，只同步[清单](#同步清单)里列出的文件。随手放进去的脚本、OpenCode 新版本写进去的新文件，在你决定共享之前都只留在本机。工具自己的设置也搬到了 `~/.config/opencode-sync/`。3.x 的电脑第一次运行时会自己完成升级；搬了什么、怎么退回，见[升级到 4.0](#升级到-40)。
 
 ## 目录
 
@@ -534,10 +534,10 @@ opencode-sync pull --force
 
 ## 升级
 
-### 升级到 4.0（预览版）
+### 升级到 4.0
 
 ```bash
-npm install -g opencode-github-sync@next
+npm install -g opencode-github-sync@latest
 ```
 
 装好后第一次运行任何命令（或者装了插件的 OpenCode 启动时），会自动做一次升级：
@@ -549,7 +549,7 @@ npm install -g opencode-github-sync@next
 
 逐台升级期间，3.4 和 4.0 的电脑可以共用一个仓库，仓库格式没变。3.4 的电脑会把清单当成普通文件收下，不受影响。
 
-**退回 3.4。** 运行 `npm install -g opencode-github-sync@latest`，然后把 `~/.config/opencode-sync/repo/.git` 搬回 `~/.config/opencode/.git`，再把 `~/.config/opencode-sync/machine.jsonc` 复制成 `~/.config/opencode/opencode-sync.jsonc`（`overrides.jsonc` 复制成 `opencode-sync.overrides.jsonc`）。之后 3.4 的同步会接着进行。
+**退回 3.4。** 运行 `npm install -g opencode-github-sync@3.4.1`，然后把 `~/.config/opencode-sync/repo/.git` 搬回 `~/.config/opencode/.git`，再把 `~/.config/opencode-sync/machine.jsonc` 复制成 `~/.config/opencode/opencode-sync.jsonc`（`overrides.jsonc` 复制成 `opencode-sync.overrides.jsonc`）。之后 3.4 的同步会接着进行。
 
 ### 升级到 OpenCode 2
 

@@ -2,9 +2,9 @@
 
 [English](./CHANGELOG.md)
 
-## 4.0.0-beta.1
+## 4.0.0
 
-预览版，发布在 npm 的 `next` 标签下。`npm install -g opencode-github-sync` 装的仍是 3.4；想试这一版用 `npm install -g opencode-github-sync@next`。完整实现 #14 的提案。
+完整实现 #14 的提案。3.x 的电脑第一次运行时会自己完成升级（见下面的**升级**）；逐台升级期间，3.4 和 4.0 的电脑可以共用一个仓库。
 
 ### 变更
 - **`~/.config/opencode` 不再是 git 仓库。** 工作副本搬到 `~/.config/opencode-sync/repo`，这个文件夹归工具自己管。每次同步前把清单里的配置文件复制进去，git 合入别的电脑的改动后再把结果复制回来。只有读取之后没人改过的文件才会被替换；中途在本机改过的文件会保留，下次推送时共享出去。
@@ -19,10 +19,19 @@
 ### 升级
 - 第一次运行时自动完成：`.git` 和镜像文件夹改名搬进 `~/.config/opencode-sync/repo`，设置和专属设置复制到工具目录，3.x 的旧文件放进恢复文件夹。如果仓库共享过默认清单没列出的根目录文件或文件夹，会写一份清单继续共享。OpenCode 自己的文件不会被动，任何一步失败都会全部恢复原样。
 - 逐台升级期间，3.4 和 4.0 的电脑可以共用一个仓库，仓库格式没变。
-- 退回方法见 README 的**升级到 4.0（预览版）**。
+- 开着自动更新的 3.x 电脑会在下一次每日检查时自己升到 4.0；其他电脑用 `npm install -g opencode-github-sync@latest` 升级。
+- 退回方法见 README 的**升级到 4.0**。
 
 ### 贡献者
 - @Ivony：在 #14 提出这次重构
+
+## 3.4.1
+
+### 修复
+- **`install.ps1` 能认出用 nvm-windows 2 装的 Node.js 了（#17）。** `scoop install nvm` 装的是 nvm-windows 2，它把 `npm` 以 `npm.exe` 的形式放在自己的 shim 文件夹里，PATH 上没有 `npm.cmd`。安装脚本以前只找 `npm.cmd`，于是报告找不到 Node.js，还提出用 winget 再装一遍。现在所有 npm 调用都用 PATH 上第一个 `npm.cmd` 或 `npm.exe`，仍然不会用会被 Restricted 执行策略拦下的 `npm.ps1`。CI 新增一项：先用 scoop 和 nvm-windows 装好 Node.js，再跑安装脚本。
+
+### 贡献者
+- @abrown28：报告 #17
 
 ## 3.4.0
 
