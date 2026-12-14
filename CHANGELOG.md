@@ -4,7 +4,11 @@
 
 ## Unreleased
 
+### CI
+- Run the test and installer matrices on Ubuntu and Windows only. macOS support in the CLI and plugin is unchanged.
+
 ### Documentation
+- Added diagrams for the Git working copy, autosync decisions, local overrides and session transfer in both languages.
 - Shortened the [quick start](./README.md) and split the reference into illustrated guides for [setup](./docs/setup.md), [settings](./docs/configuration.md) and [recovery](./docs/troubleshooting.md).
 
 ## 4.0.0

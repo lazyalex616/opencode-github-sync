@@ -30,6 +30,12 @@ opencode-sync
 
 <img src="./docs/images/icons/desktop.png" width="24" alt="" align="absmiddle"> **其他电脑**　选「关联一个仓库」→「用已有的仓库」，选中同一个仓库。若有差异，先比较再决定保留哪一份。
 
+## 同步架构
+
+<p align="center">
+  <a href="./docs/images/zh-CN/07-architecture.png"><img src="./docs/images/zh-CN/07-architecture.png" width="880" alt="每台电脑把清单选中的 OpenCode 文件复制到独立的 Git 工作副本，再通过私有仓库推送和拉取。"></a>
+</p>
+
 ## 日常同步
 
 <img src="./docs/images/icons/status.png" width="22" alt="" align="absmiddle"> `opencode-sync status` &nbsp; 查看待同步的改动。
@@ -41,6 +47,10 @@ opencode-sync
 <img src="./docs/images/icons/autosync.png" width="22" alt="" align="absmiddle"> `opencode-sync autosync enable` &nbsp; 开启自动同步。
 
 [自动同步](./docs/setup.zh-CN.md#自动同步)默认每 5 分钟运行一次，关闭 OpenCode 后也有效。想在启动时拉取配置，可以[启用插件](./docs/setup.zh-CN.md#opencode-插件)。
+
+<p align="center">
+  <a href="./docs/images/zh-CN/08-autosync-decisions.png"><img src="./docs/images/zh-CN/08-autosync-decisions.png" width="880" alt="配置和技能目录静置 60 秒后推送并接收。仍在写入时，只有本机无待同步改动、有上次写回记录且远端有更新才拉取，否则跳过。"></a>
+</p>
 
 ## 同步范围
 
@@ -57,7 +67,20 @@ opencode-sync
 
 OpenCode 1 和 2 可以共用仓库，各自只导入本版本的会话。同步会话或 OpenCode 2 登录凭据时，建议用 Node.js 24。
 
+<details>
+<summary>查看会话如何跨设备同步</summary>
+
+<p align="center">
+  <a href="./docs/images/zh-CN/10-session-transfer.png"><img src="./docs/images/zh-CN/10-session-transfer.png" width="880" alt="每个选中的会话单独压缩。导入时匹配格式，保留更新的版本，跳过 OpenCode 2 忙碌会话。两台电脑的数据库都留在本机。"></a>
+</p>
+
+</details>
+
 **同步前检查配置里的密钥。** 即使关闭凭据同步，写进共享文件的密钥也会进入 Git 历史。只在本机使用的设置请放进[专属配置](./docs/configuration.zh-CN.md#本机专属配置)。
+
+<p align="center">
+  <a href="./docs/images/zh-CN/09-local-overrides.png"><img src="./docs/images/zh-CN/09-local-overrides.png" width="880" alt="本机的 overrides.jsonc 把 Playwright 设为关闭，推送后仓库里的 mcp.playwright.enabled 仍为 true。"></a>
+</p>
 
 ## 使用指南
 
