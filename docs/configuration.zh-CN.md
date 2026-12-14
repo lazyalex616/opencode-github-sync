@@ -85,6 +85,10 @@ opencode-sync manifest local-exclude agents/personal.md
 
 ## 会话记录
 
+<p align="center">
+  <a href="./images/zh-CN/10-session-transfer.png"><img src="./images/zh-CN/10-session-transfer.png" width="880" alt="每个选中的会话单独压缩。导入时匹配格式，保留更新的版本，跳过 OpenCode 2 忙碌会话。两台电脑的数据库都留在本机。"></a>
+</p>
+
 **请只在你信任的私有仓库里开启会话和凭据同步。** 两项默认都关闭。能读取仓库的人也可以读取同步的数据，包括历史版本。用命令行同步会话或 OpenCode 2 登录凭据，建议使用 Node.js 24 或其他已启用 [`node:sqlite`](https://nodejs.org/api/sqlite.html#sqlite) 的版本。
 
 ```sh

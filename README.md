@@ -30,6 +30,12 @@ opencode-sync
 
 <img src="./docs/images/icons/desktop.png" width="24" alt="" align="absmiddle"> **Next computer** — Choose **Link a repository** → **Use an existing repository**. Pick the same repo. Choose **Show the differences first** to compare before replacing files.
 
+## How files move
+
+<p align="center">
+  <a href="./docs/images/en/07-architecture.png"><img src="./docs/images/en/07-architecture.png" width="880" alt="Each computer copies listed OpenCode files into its own Git working copy. Push and pull connect it to a private GitHub repository."></a>
+</p>
+
 ## Everyday commands
 
 <img src="./docs/images/icons/status.png" width="22" alt="" align="absmiddle"> `opencode-sync status` &nbsp; See pending changes.
@@ -41,6 +47,10 @@ opencode-sync
 <img src="./docs/images/icons/autosync.png" width="22" alt="" align="absmiddle"> `opencode-sync autosync enable` &nbsp; Enable background sync.
 
 [Autosync](./docs/setup.md#autosync) runs every five minutes by default, even with OpenCode closed. The [plugin](./docs/setup.md#opencode-plugin) pulls on startup.
+
+<p align="center">
+  <a href="./docs/images/en/08-autosync-decisions.png"><img src="./docs/images/en/08-autosync-decisions.png" width="880" alt="After 60 quiet seconds, autosync pushes and receives. During edits it only pulls if there are no pending changes, a previous write is recorded and the remote has updates. Otherwise it skips the run."></a>
+</p>
 
 ## What gets shared
 
@@ -57,7 +67,20 @@ Choose categories in **What to sync**. Run [`opencode-sync manifest`](./docs/con
 
 OpenCode 1 and 2 can share a repo. Each imports its own session format. We recommend Node.js 24 for sessions and OpenCode 2 logins.
 
+<details>
+<summary>How sessions move between computers</summary>
+
+<p align="center">
+  <a href="./docs/images/en/10-session-transfer.png"><img src="./docs/images/en/10-session-transfer.png" width="880" alt="Each selected session travels as a separate compressed file. Import keeps the newer compatible session and skips busy OpenCode 2 sessions. Both databases stay local."></a>
+</p>
+
+</details>
+
 **Check your config for secrets.** Keys written directly in shared files are visible in Git history even with credential sync off. Keep machine-specific settings in [local overrides](./docs/configuration.md#opencode-overrides).
+
+<p align="center">
+  <a href="./docs/images/en/09-local-overrides.png"><img src="./docs/images/en/09-local-overrides.png" width="880" alt="A local override disables Playwright on this computer. Pushing keeps the shared mcp.playwright.enabled value true."></a>
+</p>
 
 ## Guides
 

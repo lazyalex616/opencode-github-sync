@@ -85,6 +85,10 @@ On pull, overrides merge into `opencode.json` or `opencode.jsonc`. Objects merge
 
 ## Sessions
 
+<p align="center">
+  <a href="./images/en/10-session-transfer.png"><img src="./images/en/10-session-transfer.png" width="880" alt="Each selected session travels as a separate compressed file. Import keeps the newer compatible session and skips busy OpenCode 2 sessions. Both databases stay local."></a>
+</p>
+
 **Use a private repository you trust.** Sessions and credentials are both off by default. Anyone who can read the repository can read synced data, including older revisions. For sessions and OpenCode 2 credentials, use Node.js 24 or another release with [`node:sqlite`](https://nodejs.org/api/sqlite.html#sqlite) enabled.
 
 ```sh

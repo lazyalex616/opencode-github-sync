@@ -4,7 +4,11 @@
 
 ## 未发布
 
+### 持续集成
+- 测试和安装器检查仅在 Ubuntu 和 Windows 上运行。命令行工具和插件仍支持 macOS。
+
 ### 文档
+- 中英文说明新增四张原理图，介绍 Git 工作副本、自动同步判断、本机专属设置和会话传输。
 - 精简了[快速开始](./README.zh-CN.md)，将详细说明整理成三份图文指南，分别介绍[安装与命令行](./docs/setup.zh-CN.md)、[同步设置](./docs/configuration.zh-CN.md)和[排错与升级](./docs/troubleshooting.zh-CN.md)。
 
 ## 4.0.0
