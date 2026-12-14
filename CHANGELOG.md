@@ -2,6 +2,11 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Documentation
+- Shortened the [quick start](./README.md) and split the reference into illustrated guides for [setup](./docs/setup.md), [settings](./docs/configuration.md) and [recovery](./docs/troubleshooting.md).
+
 ## 4.0.0
 
 Implements the full proposal of #14. The first run upgrades a 3.x machine on its own (see **Upgrading** below); 3.4 and 4.0 machines can share one repository while you upgrade them one by one.
@@ -20,7 +25,7 @@ Implements the full proposal of #14. The first run upgrades a 3.x machine on its
 - Automatic on the first run: `.git` and the mirror folders are renamed into `~/.config/opencode-sync/repo`, the settings and overrides are copied into the tool's home, and the old 3.x files go to the recovery folder. If the repository shared a root file or folder the default manifest does not list, a manifest that keeps sharing it is written. OpenCode's own files are not touched, and any failure undoes the move.
 - A 3.x machine with auto-update switched on moves to 4.0 by itself on its next daily check; others upgrade with `npm install -g opencode-github-sync@latest`.
 - 3.4 and 4.0 machines can share one repository while you upgrade; the repository format is unchanged.
-- Going back: see **Upgrading to 4.0** in the README.
+- See [Roll back to 3.4.1](./docs/troubleshooting.md#roll-back-to-341) to undo the migration.
 
 ### Contributors
 - @Ivony — proposed the restructure in #14
@@ -62,8 +67,7 @@ Implements the full proposal of #14. The first run upgrades a 3.x machine on its
 
 ## 3.3.0
 
-OpenCode 2 support. Upgrade every machine before or together with OpenCode 2;
-see **Upgrading to OpenCode 2** in the README.
+OpenCode 2 support. [Upgrade each machine](./docs/troubleshooting.md#opencode-2) before or together with OpenCode 2.
 
 ### Security
 - **OpenCode 2's `service.json` is never committed.** OpenCode 2 writes it into the config folder (service settings and a password) and into the state folder (URL, process id and a password). The config folder is the repository, so 3.2.0 committed the first, and the state mirror carried the second. Both are now ignored, removed from the repository on the next push, and this machine's own copy survives pulling an older commit that still has another machine's. Lock files, prompt history and recent-file lists (`_state/locks/`, `prompt-history.jsonl`, `frecency.jsonl`) are machine-local for the same reason. The files stay in the repository's history; the password only opens the local background service on that machine.
@@ -130,7 +134,7 @@ see **Upgrading to OpenCode 2** in the README.
 - **OpenCode 2 support.** One package now loads on both OpenCode 1.x and 2.x. Thanks @vitaly74 (#6). How it works:
   - The default export is a single object that satisfies both loaders. OpenCode 2 looks for `{ id, setup }`: `setup(ctx)` registers the `opencode_sync` tool through `ctx.tool.transform`, subscribes to `session.idle` through `ctx.event.subscribe` for the optional idle push, and runs the startup pull. OpenCode 1.x (1.3.4 and later) sees the same object's `id` and `server()` and calls `server()` once, so the plugin is registered exactly once.
   - No dependency on `@opencode/plugin`; the V2 context is used structurally.
-  - **Config key.** OpenCode 1.x reads only `"plugin"` and silently drops `"plugins"`. OpenCode 2 reads its native `"plugins"` and still accepts the legacy `"plugin"`. So `"plugin": ["opencode-github-sync"]` is the one form that works on both, and it is what the README recommends. A 2.x-only setup may use `"plugins"`, but never list the plugin under both keys: 2.x loads both lists.
+  - **Config key.** OpenCode 1.x reads only `"plugin"` and silently drops `"plugins"`. OpenCode 2 accepts both keys. The [plugin setup guide](./docs/setup.md#opencode-plugin) uses `"plugin": ["opencode-github-sync"]` for compatibility. Register the plugin only once because 2.x loads both lists.
   - Plugin cache pruning reads both keys, so a mixed fleet where some machines are on 1.x and some on 2.x keeps every plugin either version needs.
   - OpenCode 1.0–1.3.3 iterate every export and call each as a function, which the new object default export cannot satisfy. Stay on 3.0.1 there.
 

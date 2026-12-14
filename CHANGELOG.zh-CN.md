@@ -2,6 +2,11 @@
 
 [English](./CHANGELOG.md)
 
+## 未发布
+
+### 文档
+- 精简了[快速开始](./README.zh-CN.md)，将详细说明整理成三份图文指南，分别介绍[安装与命令行](./docs/setup.zh-CN.md)、[同步设置](./docs/configuration.zh-CN.md)和[排错与升级](./docs/troubleshooting.zh-CN.md)。
+
 ## 4.0.0
 
 完整实现 #14 的提案。3.x 的电脑第一次运行时会自己完成升级（见下面的**升级**）；逐台升级期间，3.4 和 4.0 的电脑可以共用一个仓库。
@@ -20,7 +25,7 @@
 - 第一次运行时自动完成：`.git` 和镜像文件夹改名搬进 `~/.config/opencode-sync/repo`，设置和专属设置复制到工具目录，3.x 的旧文件放进恢复文件夹。如果仓库共享过默认清单没列出的根目录文件或文件夹，会写一份清单继续共享。OpenCode 自己的文件不会被动，任何一步失败都会全部恢复原样。
 - 逐台升级期间，3.4 和 4.0 的电脑可以共用一个仓库，仓库格式没变。
 - 开着自动更新的 3.x 电脑会在下一次每日检查时自己升到 4.0；其他电脑用 `npm install -g opencode-github-sync@latest` 升级。
-- 退回方法见 README 的**升级到 4.0**。
+- 如需撤销迁移，请参阅[退回 3.4.1](./docs/troubleshooting.zh-CN.md#退回-341)。
 
 ### 贡献者
 - @Ivony：在 #14 提出这次重构
@@ -59,7 +64,7 @@
 
 ## 3.3.0
 
-支持 OpenCode 2。请在升级 OpenCode 2 之前或同时，把每台电脑都升到这个版本；具体步骤见 README 的**升级到 OpenCode 2**。
+支持 OpenCode 2。请在升级 OpenCode 2 之前或同时，按[升级指南](./docs/troubleshooting.zh-CN.md#opencode-2)把每台电脑都升到这个版本。
 
 ### 安全
 - **OpenCode 2 的 `service.json` 永远不会提交。** OpenCode 2 会在配置目录里写一份（服务设置和一个密码），在状态目录里再写一份（地址、进程号和一个密码）。配置目录本身就是仓库，所以 3.2.0 会把第一份提交上去，状态目录镜像又带上了第二份。现在两份都被忽略，下次推送时会从仓库里删掉；拉取到旧版本留下的、别的电脑的那份时，本机自己的副本也不会被覆盖。锁文件、输入历史和最近文件列表（`_state/locks/`、`prompt-history.jsonl`、`frecency.jsonl`）同理改为只留在本机。这些文件仍留在仓库历史里；里面的密码只能打开那台电脑本地的后台服务。
@@ -126,7 +131,7 @@
 - **支持 OpenCode 2。** 同一个包现在在 OpenCode 1.x 和 2.x 上都能加载。感谢 @vitaly74（#6）。原理如下：
   - 默认导出是一个同时满足两种加载方式的对象。OpenCode 2 找的是 `{ id, setup }`：`setup(ctx)` 通过 `ctx.tool.transform` 注册 `opencode_sync` 工具，通过 `ctx.event.subscribe` 监听 `session.idle` 以支持可选的空闲推送，并在启动时拉取一次。OpenCode 1.x（1.3.4 及以上）看到的是同一个对象上的 `id` 和 `server()`，只调用一次 `server()`，所以插件只注册一次，不会重复。
   - 不依赖 `@opencode/plugin`，V2 的上下文按结构直接使用。
-  - **配置写法。** OpenCode 1.x 只读 `"plugin"`，遇到 `"plugins"` 会直接丢掉且不报错；OpenCode 2 读自己的新写法 `"plugins"`，同时也认旧的 `"plugin"`。所以 `"plugin": ["opencode-github-sync"]` 是两个版本都能用的唯一写法，README 也推荐这样写。只用 2.x 的话可以写 `"plugins"`，但不要两个键里都写这个插件，2.x 会把两个列表都加载一遍。
+  - **配置写法。** OpenCode 1.x 只读 `"plugin"`，会忽略 `"plugins"`。OpenCode 2 两个字段都读。[插件安装指南](./docs/setup.zh-CN.md#opencode-插件)采用兼容两个版本的 `"plugin": ["opencode-github-sync"]`。只需注册一次，以免 2.x 重复加载。
   - 清理插件缓存时同时读取两个键，有的机器在 1.x、有的在 2.x 时，两个版本需要的插件都不会被误删。
   - OpenCode 1.0–1.3.3 会把每个导出都当函数调用，新的对象形式默认导出满足不了，这些版本请继续使用 3.0.1。
 
