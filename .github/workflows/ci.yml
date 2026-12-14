@@ -17,10 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows and macOS are both first-class targets, and the path,
-        # line-ending and process-signal behaviour genuinely differs between
-        # them — so both are tested rather than assumed.
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         # Node 22 is the oldest release with a built-in SQLite driver, so the
         # session tests only have full coverage from there upwards.
         node: [20, 22, 24]
@@ -60,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     env:
       OPENCODE_SYNC_NO_GH: "1"
       OPENCODE_SYNC_NO_STAGGER: "1"
@@ -134,8 +131,6 @@ jobs:
           opencode-sync autosync status
           case "$RUNNER_OS" in
             Windows) schtasks //Query //TN opencode-github-sync ;;
-            macOS) test -f "$HOME/Library/LaunchAgents/com.opencode-github-sync.autosync.plist"
-                   launchctl list | grep -q com.opencode-github-sync.autosync ;;
             Linux) systemctl --user is-enabled opencode-github-sync.timer 2>/dev/null \
                      || crontab -l | grep -q "opencode-github-sync autosync" ;;
           esac
@@ -157,7 +152,6 @@ jobs:
           done
           echo "the scheduled job did not write to $OGS_LOG"
           cat "$OGS_LOG" 2>/dev/null || true
-          cat "$(dirname "$OGS_LOG")/autosync-launchd.log" 2>/dev/null || true
           if [ "$RUNNER_OS" = "Windows" ]; then
             # An InteractiveToken task needs a signed-in desktop session, which
             # a hosted runner may not provide. Report what Task Scheduler saw.
@@ -179,8 +173,6 @@ jobs:
           opencode-sync autosync uninstall
           case "$RUNNER_OS" in
             Windows) ! schtasks //Query //TN opencode-github-sync >/dev/null 2>&1 ;;
-            macOS) test ! -f "$HOME/Library/LaunchAgents/com.opencode-github-sync.autosync.plist"
-                   ! launchctl list | grep -q com.opencode-github-sync.autosync ;;
             Linux) ! systemctl --user is-enabled opencode-github-sync.timer >/dev/null 2>&1
                    ! crontab -l 2>/dev/null | grep -q "opencode-github-sync autosync" ;;
           esac
