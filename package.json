@@ -1,6 +1,6 @@
 {
   "name": "opencode-github-sync",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "description": "Sync your OpenCode config, skills, and selected sessions across machines via a private GitHub repo — as a plugin or a CLI.",
   "type": "module",
   "license": "MIT",
@@ -49,6 +49,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:native": "node scripts/build-native.mjs",
     "dev": "tsc -p tsconfig.build.json --watch",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -63,5 +64,8 @@
     "@types/node": "^22.10.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "jsonc-parser": "^3.3.1"
   }
 }

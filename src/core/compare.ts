@@ -43,10 +43,12 @@ const SKIP_TOP = new Set([
 const SKIP_ANY = new Set(["node_modules", "logs", "log", "__pycache__", ".venv", "venv"]);
 const SKIP_FILES = new Set([".DS_Store", "Thumbs.db", "desktop.ini", "bun.lock"]);
 
-/** The blob id git would assign to this content once normalised to LF. */
-export function gitBlobId(content: Buffer): string {
-  const binary = content.includes(0);
-  const data = binary ? content : Buffer.from(content.toString("utf8").replace(/\r\n/g, "\n"));
+/** Normalize line endings as bytes. Arbitrary attachments need not be UTF-8. */
+export function gitBlobId(content: Buffer, exactBytes = false): string {
+  const data =
+    exactBytes || content.includes(0) || !content.includes("\r\n")
+      ? content
+      : Buffer.from(content.toString("latin1").replace(/\r\n/g, "\n"), "latin1");
   return createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
 }
 

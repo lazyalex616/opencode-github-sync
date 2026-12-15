@@ -41,6 +41,8 @@ opencode-sync manifest local-exclude agents/personal.md
 
 ## 共享策略与本机设置
 
+定时同步会在本机轮转日志里追加 `cycle` JSON 记录。可以对比 `outcome`（跳过、无变化、有变化、失败）、`elapsedMs`、`phasesMs` 和 `git` 调用次数。等待错峰的时间不是 CPU 用时，Git 用时已包含在调用它的阶段内，不能相加。没有暂存变动、且本地、跟踪分支与远端提交一致时，应只有一次 `ls-remote`，没有 `fetch` 或 `push`。
+
 在工作副本中编辑 `opencode-sync.policy.jsonc` 并推送，即可为多台电脑设置默认值。下面的策略让各台电脑保留自己的界面状态，并从原始来源安装下载的技能。
 
 ```jsonc
@@ -68,6 +70,40 @@ opencode-sync manifest local-exclude agents/personal.md
 | `guard.maxFileBytes` | 单个文件 2 MiB |
 
 `guard.skipDirs` 默认跳过 `node_modules`、`.venv`、`venv`、`__pycache__`、`dist` 和 `.cache`。
+
+## 可选的原生调度
+
+现有安装默认由系统定时任务调度（省略 `autosync.scheduler` 或设为 `"timer"`）。在**已关联的独立工作副本**上试用时，在本机 `machine.jsonc` 设置 `"autosync": {"enabled":true,"scheduler":"native","settleSeconds":30}`。定时任务将跳过执行，命令行、插件和原生调度仍共用同一把同步锁。共享策略不能替本机开启自动同步。
+
+在装有 Node、Git 和 Go 1.23 及以上版本的源码目录执行 `npm run build` 和 `npm run build:native`。用构建输出的可执行文件加 `-cli <dist/cli/index.js 的绝对路径>` 启动，可选 `-node <node 的绝对路径>`。`-once` 会运行一次**真实同步**后退出，省略则持续监听。npm 不会安装常驻服务、定时任务或原生程序。Windows 版本使用图形子系统并隐藏子进程控制台。切回时先退出调度器，改回 `"scheduler":"timer"`，使用原来的定时任务；未安装过时用 `opencode-sync autosync enable`。
+
+协议第 1 版通过标准输入输出交换有大小限制的 JSON。读取本机计划后，启动、文件停止改动、远端变化、维护到期和每 15 分钟的兜底检查都可以唤起 Node。每 60 秒用 `git ls-remote` 查询本机工作副本的 `origin`。如果本机设置了代理，启动环境里没有相同的 `OPENCODE_SYNC_PROXY` 或 HTTPS 代理，远端检查交给 Node 兜底。忙碌、暂停、未确认或失败时保留待办。发送和接收各有 50 秒的最短间隔，原生模式仅在确实要发布时等候错峰。调度器只输出计数。在 `companion/` 下运行 `go test ./...` 和 `go vet ./...`；将 `SYNC_TEST_CLI` 设为已构建的命令行入口绝对路径，可加入临时本地仓库的联调测试。
+
+## MCP 和技能的同步范围
+
+在各台电脑的 `machine.jsonc` 里设置不同的 `machineAlias`。在同步工作副本根目录的 `opencode-sync.policy.jsonc` 里写 `{"items":{"mcp":{"preview":["studio"]},"skills":{"preview":false}}}`，就能让 MCP 仅在 `studio` 上同步，同名技能由各台电脑独立管理。名称按原样匹配，包括 `.` 和 `@`。多台电脑可分组：
+
+```jsonc
+{
+  "groups": { "design": ["studio", "office"] },
+  "items": {
+    "mcp": { "layout.preview": ["@design"], "personal": false },
+    "skills": { "render": ["studio"], "writing": true }
+  }
+}
+```
+
+省略表示沿用已有规则。`true` 允许所有符合条件的电脑同步，`false` 表示各台电脑独立保留，非空列表可选指定电脑或 `@组名`。已有范围限制和关闭的类别仍然有效。分组允许嵌套，不能循环。分组外的电脑不会把缺少的条目当作删除传出去。此前下发过、未改动的副本可以收回到恢复目录，本机编辑过的内容留在本机。规则控制配置分发，不限制 Git 历史的读取。MCP 的开关独立，规则本身不安装或启动程序。
+
+运行 `opencode-sync scope` 查看明确配置的条目，`opencode-sync scope --machine office` 按另一个别名预览。`targets` 是展开分组、与旧条目限制取交集后的电脑列表（`null` 表示全部，`[]` 表示没有）。`reason` 会说明本机类别开关的影响，文件仍须符合清单。预览不更改身份或配置，也不输出启动命令。其他配置键、路径或额外文件沿用 `scopes` 规则。使用新规则前请先升级所有客户端。
+
+原有规则仍可使用，例如 `{"scopes":{"design":{"machines":["studio"],"skills":["render"],"keys":{"opencode.jsonc":[["mcp","servers","layout.preview"]]},"paths":["commands/design/"],"extraPaths":[".tool/design.json"]}}}`。`paths` 使用不带正负号的匹配模式，`extraPaths` 精确匹配。同一旧选择器出现多次时取别名并集，再与新条目规则取交集。受限分支有新提交时会拒绝从旧版本强推。重新加入时，独立副本和共享值有冲突就会提示处理。
+
+## 评估已有配置仓库
+
+`opencode-sync assess` 读取本机索引，统计待处理改动，列出清单未覆盖的目录、建议的清单行、旧镜像和可能同时写入的程序。已有独立工作副本时还会进行对照。评估不联网拉取、不修改索引、不迁移、不执行维护，也不会授权接管。只有识别出的 3.x 安装才会走原有升级流程。接管前需核对写入方、未知路径和离线电脑。
+
+以下 `compatibility` 设置只在 `machine.jsonc` 中生效。`v2Only` 让已停用的 V1 界面文件留在本机，并防止 `cli.json` 一次丢失多项设置。`structuralMerge` 根据两边共同的原版尝试合并支持的 JSON/JSONC 文件，同一键的冲突会提示处理。`recovery` 也会记录正常替换，只有带清单且内容未变的受管恢复集才在七天后清理。`registeredInstalls` 为有安装记录的新增或更新技能单列 100 MiB 限额，单文件上限仍有效。`preserveMetadata` 保留已有仓库的元数据和历史本机条目。`legacyMirrors` 将 `"_tool/pref.json"` 这样的旧镜像路径映射到本机已配置的 `extraPaths` 项。`fleet` 需要独立接入程序，未核实身份、唯一写入方、约定提交和各项私有能力前拒绝写入。标准命令行不从共享策略加载私有代码。
 
 ## 本机专属配置
 

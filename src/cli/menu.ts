@@ -7,7 +7,7 @@ import { redactValue, writeBundle } from "../core/bundle.js";
 import { compareWithRemote } from "../core/compare.js";
 import { setChildProxy } from "../core/env.js";
 import { git } from "../core/git.js";
-import type { GuardReport } from "../core/guard.js";
+import { type GuardReport, MAX_INSTALL_BYTES } from "../core/guard.js";
 import { fileHistory, listDevices, restoreFile, trackedFiles } from "../core/history.js";
 import { hostAlias, sanitizeAlias } from "../core/host.js";
 import { parseJsonc } from "../core/jsonc.js";
@@ -431,6 +431,13 @@ async function confirmLarge(ctx: Ctx, report: GuardReport): Promise<boolean> {
   const limits = settings(ctx).guard;
   write();
   warn(t("largeTitle"));
+  if (report.reasons.includes("install"))
+    detail(
+      t("largeBytes", {
+        size: formatBytes(report.installBytes ?? 0),
+        limit: formatBytes(MAX_INSTALL_BYTES),
+      }),
+    );
   if (report.reasons.includes("files"))
     detail(t("largeFiles", { n: report.addedFiles, limit: limits.maxFiles }));
   if (report.reasons.includes("bytes")) {
@@ -507,6 +514,11 @@ async function preview(ctx: Ctx): Promise<boolean> {
   const outFiles = out.files;
   const inFiles = incoming?.files ?? [];
   if (outFiles.length === 0 && inFiles.length === 0) {
+    if (out.changed || incoming?.changed) {
+      info(out.changed ? out.message : incoming!.message);
+      return ctx.ui.confirm(t("previewConfirm"), true);
+    }
+    if (!incoming) throw new Error(t("previewFailed"));
     ok(t("previewNothing"));
     return false;
   }
@@ -694,6 +706,10 @@ export async function enableAutosync(ctx: Pick<Ctx, "roots" | "scheduler">): Pro
   const s = loadSettings(ctx.roots.config);
   s.autosync.enabled = true;
   saveSettings(s, ctx.roots.config);
+  if (s.autosync.scheduler === "native") {
+    info(t("nativeOwner"));
+    return true;
+  }
   const result = ctx.scheduler.install(ctx.roots, s);
   if (!result.ok) {
     fail(t("autoInstallFailed", { error: result.detail.join("; ") }));

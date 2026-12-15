@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { CATEGORY_PATHS, type CategoryKey, disabledCategories } from "./categories.js";
+import { rejectLink } from "./fsx.js";
 import { AGENTS_DIR, DATA_DIR, SESSIONS_DIR, STATE_DIR } from "./paths.js";
+import { restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
 
 /**
@@ -67,6 +69,7 @@ export const RESERVED_ROOT = new Set([
   "opencode-sync.jsonc",
   "opencode-sync.overrides.jsonc",
   ".opencode-sync.lock",
+  ".device-identity.json",
   "service.json",
   "logs",
   AGENTS_DIR,
@@ -182,19 +185,29 @@ export function categoryRules(disabled: CategoryKey[]): string[] {
 
 /** The shared manifest's lines from the working copy, or the default. */
 export function sharedManifestLines(repoRoot: string): string[] {
+  const file = path.join(repoRoot, MANIFEST_FILE);
+  rejectLink(file, "source");
   try {
-    return fs.readFileSync(path.join(repoRoot, MANIFEST_FILE), "utf8").split(/\r?\n/);
-  } catch {
+    return fs.readFileSync(file, "utf8").split(/\r?\n/);
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
     return [...DEFAULT_MANIFEST];
   }
 }
 
 /** Shared manifest, then this machine's lines, then its switched-off categories. */
-export function effectiveRules(repoRoot: string, settings: Settings): Rules {
+export function effectiveRules(
+  repoRoot: string,
+  settings: Settings,
+  scope = restrictions(repoRoot, settings),
+  shared = sharedManifestLines(repoRoot),
+): Rules {
   return parseRules([
-    ...sharedManifestLines(repoRoot),
+    ...shared,
     ...(settings.manifest ?? []),
     ...categoryRules(disabledCategories(settings.categories)),
+    ...(settings.compatibility?.v2Only ? ["-tui.json", "-tui.jsonc"] : []),
+    ...scope.paths.map((pattern) => `-${pattern}`),
   ]);
 }
 
@@ -214,15 +227,21 @@ export function listIncluded(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(rel ? path.join(root, rel) : root, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err: any) {
+      if (err.code === "ENOENT" && !rel) return;
+      throw err;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (!rel && RESERVED_ROOT.has(entry.name)) continue;
       if (entry.isDirectory()) {
-        if (!SKIP_ANY_DIR.has(entry.name) && !skip.has(entry.name)) walk(child, depth + 1);
+        if (
+          !SKIP_ANY_DIR.has(entry.name) &&
+          !skip.has(entry.name) &&
+          !fs.existsSync(path.join(root, child, "pyvenv.cfg"))
+        )
+          walk(child, depth + 1);
         continue;
       }
       if (entry.isFile() && isIncluded(rules, child, skip)) out.push(child);

@@ -1,0 +1,11 @@
+schema: spec-driven
+
+context: |
+  Language: English
+  All artifacts must be written in English.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  The npm CLI and OpenCode plugin share a TypeScript/Node.js core. The native
+  scheduler is optional. Use synthetic identities, isolated homes and local bare
+  Git remotes. Keep real user content out of source, fixtures and telemetry.
+  Maintain English and Simplified Chinese release notes and usage guides.

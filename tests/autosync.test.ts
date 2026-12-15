@@ -17,8 +17,10 @@ import {
 import { LargeChangeError } from "../src/core/guard.js";
 import type { Roots } from "../src/core/paths.js";
 import { emptySummary } from "../src/core/reporter.js";
+import { resolvePolicy } from "../src/core/scopes.js";
 import { type Settings, defaultSettings } from "../src/core/settings.js";
 import { PushRaceError, type SyncResult } from "../src/core/sync.js";
+import { measureCycle } from "../src/core/timings.js";
 
 /**
  * The scheduling rules, exercised with a fake clock and fake sync functions.
@@ -82,7 +84,8 @@ function harness(patch: Partial<AutosyncDeps> = {}): Harness {
     },
     random: () => 0,
     loadSettings: () => settings,
-    push: async () => {
+    push: async (options) => {
+      options.beforeSkills?.(resolvePolicy({}, settings));
       calls.push("push");
       return result("Pushed 1 change(s)");
     },
@@ -111,12 +114,71 @@ function harness(patch: Partial<AutosyncDeps> = {}): Harness {
 }
 
 describe("autosync gate", () => {
+  it("separates scheduled work from failure diagnostics and keeps payloads out of metrics", async () => {
+    const h = harness();
+    await runAutosync(h.deps, "private-trigger");
+    h.clock.now += 10 * MIN;
+    h.deps.push = async () => {
+      throw new Error("private-error");
+    };
+    await runAutosync(h.deps);
+    const lines = h.logs.filter((line) => line.startsWith("cycle "));
+    expect(lines.join("")).not.toContain("private-");
+    const records = lines.map((line) => JSON.parse(line.slice(6)));
+    expect(records.map((row) => row.outcome)).toEqual(["changed", "failed"]);
+    expect(records[0].phasesMs.wait).toBeGreaterThanOrEqual(0);
+    expect(h.calls.filter((x) => x === "release")).toHaveLength(2);
+    await expect(
+      measureCycle(
+        () => {
+          throw new Error("disk full");
+        },
+        async () => result("ok"),
+      ),
+    ).resolves.toMatchObject({ changed: true });
+  });
   it("does nothing unless enabled on this machine", async () => {
     const h = harness();
     h.settings.autosync.enabled = false;
     const outcome = await runAutosync(h.deps);
     expect(outcome.action).toBe("skip");
     expect(h.calls).not.toContain("push");
+  });
+
+  it("admits native sends and receives on independent floors and runs maintenance by deadline", async () => {
+    const h = harness({
+      reconcileUpstream: () => {
+        h.calls.push("maintain");
+        return "";
+      },
+    });
+    h.settings.autosync.scheduler = "native";
+    h.settings.upstreamSkills.enabled = true;
+    const wake = (reason: string) => runAutosync(h.deps, reason, "native");
+    expect((await wake("startup")).action).toBe("push");
+    h.clock.now += 10000;
+    expect((await wake("change")).action).toBe("skip");
+    expect((await wake("remote")).action).toBe("receive");
+    expect((await wake("remote")).action).toBe("skip");
+    h.clock.now += 40000;
+    expect((await wake("change")).action).toBe("push");
+    h.clock.now += MIN;
+    await wake("change");
+    expect(h.calls.filter((c) => c === "maintain")).toHaveLength(1);
+    h.clock.now += 60 * MIN;
+    await wake("maintenance");
+    expect(h.calls.filter((c) => c === "maintain")).toHaveLength(2);
+  });
+
+  it("checks the timer again under lock when the user pauses during stagger", async () => {
+    const h = harness();
+    delete process.env.OPENCODE_SYNC_NO_STAGGER;
+    h.settings.machineAlias = "laptop";
+    h.deps.sleep = async () => {
+      h.settings.autosync.pausedUntil = h.clock.now + MIN;
+    };
+    expect((await runAutosync(h.deps)).reason).toMatch(/paused/);
+    expect(h.calls).toEqual(["release"]);
   });
 
   it("pushes when idle, enabled and due", async () => {

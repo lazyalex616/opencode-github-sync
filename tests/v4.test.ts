@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git } from "../src/core/git.js";
+import { parseJsonc } from "../src/core/jsonc.js";
 import {
   DEFAULT_MANIFEST,
   MANIFEST_FILE,
@@ -15,9 +16,10 @@ import {
 import { migrateFrom3x, needsMigration } from "../src/core/migrate.js";
 import { type Roots, repoDir, toolRoot } from "../src/core/paths.js";
 import { listRecovery } from "../src/core/recovery.js";
-import { DEFAULT_GITATTRIBUTES } from "../src/core/repo.js";
+import { DEFAULT_GITATTRIBUTES, readStageOutMark } from "../src/core/repo.js";
 import { CollectingReporter } from "../src/core/reporter.js";
 import {
+  POLICY_FILE,
   type Settings,
   defaultSettings,
   loadSettings,
@@ -84,6 +86,257 @@ const opts = (m: Machine, extra = {}) => ({
   ...extra,
 });
 const tracked = (m: Machine): string => git(["ls-files"], { cwd: repoDir(m.roots) }).stdout;
+
+describe("item projection", () => {
+  const item = "layout.preview";
+  const config = (m: Machine, file = "opencode.jsonc") => path.join(m.roots.config, file);
+  const skill = (m: Machine) => path.join(m.roots.agents, item, "SKILL.md");
+  const lock = (m: Machine) => path.join(path.dirname(m.roots.agents), ".skill-lock.json");
+  const bundled = (m: Machine) => config(m, `skills/${item}/SKILL.md`);
+  const data = (m: Machine) => parseJsonc(read(config(m)));
+  const launch = { disabled: true, command: ["sample", "v1"] };
+  function author(m: Machine) {
+    write(
+      config(m),
+      `{\r\n// shared note\r\n"model":"m0","mcp":{"servers":{"${item}":${JSON.stringify(launch)},"private":{"command":["author-only"]},}},\r\n}\r\n`,
+    );
+    write(
+      config(m, "opencode.json"),
+      JSON.stringify({ mcp: { [item]: { enabled: false }, sibling: { enabled: true } } }),
+    );
+    write(skill(m), "shared\n");
+    write(bundled(m), "built in\n");
+    write(
+      lock(m),
+      JSON.stringify({
+        skills: { [item]: { version: "shared" }, solo: { version: "private-author" } },
+      }),
+    );
+    write(path.join(m.roots.agents, "solo", "SKILL.md"), "mine\n");
+  }
+  function select(m: Machine, aliases: string[]) {
+    write(
+      path.join(repoDir(m.roots), POLICY_FILE),
+      JSON.stringify({
+        groups: { desk: aliases },
+        items: {
+          mcp: { [item]: ["@desk"], private: false },
+          skills: { [item]: ["@desk"], solo: false },
+        },
+      }),
+    );
+  }
+  function member(m: Machine) {
+    expect(data(m).mcp.servers[item]).toEqual(launch);
+    expect(parseJsonc(read(config(m, "opencode.json"))).mcp[item]).toEqual({ enabled: false });
+    expect(read(skill(m))).toBe("shared\n");
+    expect(read(bundled(m))).toBe("built in\n");
+    expect(parseJsonc(read(lock(m))).skills[item]).toEqual({ version: "shared" });
+  }
+  function outside(m: Machine) {
+    expect(data(m).mcp.servers[item]).toBeUndefined();
+    expect(parseJsonc(read(config(m, "opencode.json"))).mcp[item]).toBeUndefined();
+    expect(fs.existsSync(skill(m))).toBe(false);
+    expect(fs.existsSync(bundled(m))).toBe(false);
+    expect(fs.existsSync(lock(m)) && parseJsonc(read(lock(m))).skills?.[item]).toBeFalsy();
+  }
+  it("isolates a third machine's custom entries and lock during normal and forced sibling updates", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    const c = machine("mobile");
+    select(a, ["studio", "office"]);
+    author(a);
+    await push(opts(a));
+    await pull(opts(b));
+    member(b);
+    expect(data(b).mcp.servers.private).toBeUndefined();
+    expect(tracked(b)).not.toContain("solo/");
+    const custom = { command: ["local-only"] };
+    write(
+      config(c),
+      JSON.stringify({ mcp: { servers: { [item]: custom, private: { disabled: true } } } }),
+    );
+    write(
+      lock(c),
+      JSON.stringify({ skills: { [item]: { version: "local" }, solo: { version: "local" } } }),
+    );
+    write(skill(c), "mobile edit\n");
+    write(bundled(c), "mobile bundled\n");
+    write(overridesPath(c.roots.config), '{"privateSetting":"not-shared"}');
+    await pull(opts(c));
+    for (const force of [false, true]) {
+      write(config(c), read(config(c)).replace(/"model":"m\d"/, `"model":"m${force ? 2 : 1}"`));
+      await push(opts(c, { force }));
+      await pull(opts(c, { force: true }));
+      expect(data(c).mcp.servers).toEqual({ [item]: custom, private: { disabled: true } });
+      expect(data(c).privateSetting).toBe("not-shared");
+      expect(read(config(c))).toContain("// shared note");
+      expect(read(skill(c))).toBe("mobile edit\n");
+      expect(read(bundled(c))).toBe("mobile bundled\n");
+      expect(parseJsonc(read(lock(c))).skills).toEqual({
+        [item]: { version: "local" },
+        solo: { version: "local" },
+      });
+      expect(read(path.join(repoDir(c.roots), "opencode.jsonc"))).not.toMatch(
+        /author-only|local-only|not-shared/,
+      );
+      expect(read(path.join(repoDir(c.roots), "_agents/.skill-lock.json"))).not.toMatch(
+        /local|private-author/,
+      );
+    }
+    await pull(opts(b));
+    member(b);
+    expect(data(b).model).toBe("m2");
+    await pull(opts(a));
+    member(a);
+    expect(data(a).mcp.servers.private.command).toEqual(["author-only"]);
+  }, 45000);
+
+  it("projects policy-only edits on the publishing machine and recovers an interrupted rejoin", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    const c = machine("mobile");
+    select(a, ["studio", "office"]);
+    author(a);
+    await push(opts(a));
+    await pull(opts(b));
+    await pull(opts(c));
+    outside(c);
+    select(b, ["studio"]);
+    await push(opts(b));
+    outside(b);
+    expect(listRecovery(b.roots).length).toBeGreaterThan(0);
+    select(b, ["studio", "office", "mobile"]);
+    await push(opts(b));
+    member(b);
+    const repo = repoDir(c.roots);
+    const before = readStageOutMark(repo);
+    expect(git(["pull", "--ff-only", "origin", "main"], { cwd: repo }).ok).toBe(true);
+    expect(readStageOutMark(repo)).toBe(before);
+    write(config(c), read(config(c)).replace('"m0"', '"during-interruption"'));
+    await push(opts(c));
+    member(c);
+    await pull(opts(a));
+    member(a);
+    expect(data(a).model).toBe("during-interruption");
+  }, 45000);
+
+  it("never republishes a stashed registration after a policy narrows while a member is offline", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    select(a, ["studio", "office"]);
+    author(a);
+    await push(opts(a));
+    await pull(opts(b));
+    write(config(b), read(config(b)).replace('"v1"', '"private-change"'));
+    write(skill(b), "edited offline\n");
+    select(a, ["studio"]);
+    await push(opts(a));
+    await pull(opts(b));
+    write(config(b), read(config(b)).replace('"m0"', '"m3"'));
+    await push(opts(b));
+    await pull(opts(a));
+    expect(data(a).model).toBe("m3");
+    member(a);
+    expect(read(config(b))).toContain("private-change");
+    expect(read(skill(b))).toBe("edited offline\n");
+  }, 45000);
+
+  it("guards missing roots, unknown ownership, stale forced writers and changed identity", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    select(a, ["studio", "office"]);
+    author(a);
+    await push(opts(a));
+    await pull(opts(b));
+    const repo = repoDir(b.roots);
+    const mark = readStageOutMark(repo);
+    fs.renameSync(b.roots.agents, `${b.roots.agents}-offline`);
+    await expect(push(opts(b))).rejects.toThrow(/missing source/);
+    expect(readStageOutMark(repo)).toBe(mark);
+    expect(read(path.join(repo, "_agents", item, "SKILL.md"))).toBe("shared\n");
+    fs.renameSync(`${b.roots.agents}-offline`, b.roots.agents);
+    b.settings.machineAlias = "mobile";
+    await expect(push(opts(b))).rejects.toThrow(/alias changed/);
+    member(b);
+    b.settings.machineAlias = "office";
+    select(a, ["studio"]);
+    await push(opts(a));
+    await expect(push(opts(b, { force: true }))).rejects.toThrow(/branch has moved/);
+    fs.rmSync(path.join(repo, ".git/info/opencode-sync-stage-out.json"));
+    await pull(opts(b));
+    // No proof: even matching bytes cannot be withdrawn from an unowned tree.
+    member(b);
+  }, 45000);
+
+  it("leaves an independent installer junction alone but refuses any unexpected link", async () => {
+    const a = machine("studio");
+    select(a, ["studio"]);
+    write(config(a), "{}");
+    const target = path.join(sandbox, "owned-outside");
+    write(path.join(target, "SKILL.md"), "installer content");
+    const link = path.join(a.roots.agents, "solo");
+    fs.symlinkSync(target, link, "junction");
+    write(skill(a), "normal");
+    await push(opts(a));
+    await pull(opts(a, { force: true }));
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(read(path.join(target, "SKILL.md"))).toBe("installer content");
+    expect(tracked(a)).not.toContain("solo/");
+    expect(tracked(a)).toContain(`${item}/SKILL.md`);
+    fs.symlinkSync(target, path.join(a.roots.agents, "unexpected"), "junction");
+    await expect(push(opts(a))).rejects.toThrow(/symlink\/junction/);
+  }, 30000);
+
+  it("withdraws exact non-UTF8 attachments and protects byte-only edits to -text files", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    select(a, ["studio", "office"]);
+    author(a);
+    const attachment = (m: Machine, store: (m: Machine) => string) =>
+      path.join(path.dirname(store(m)), "sample.dat");
+    for (const store of [skill, bundled]) {
+      write(path.join(path.dirname(store(a)), ".gitattributes"), "*.dat -text\n");
+      fs.writeFileSync(attachment(a, store), Buffer.from([0xff, 0x41, 13, 10]));
+    }
+    await push(opts(a));
+    await pull(opts(b));
+    fs.writeFileSync(attachment(b, bundled), Buffer.from([0xfe, 0x41, 13, 10]));
+    select(a, ["studio"]);
+    await push(opts(a));
+    await pull(opts(b));
+    expect(fs.existsSync(skill(b))).toBe(false);
+    expect(fs.existsSync(attachment(b, skill))).toBe(false);
+    expect(read(bundled(b))).toBe("built in\n");
+    expect(fs.readFileSync(attachment(b, bundled))).toEqual(Buffer.from([0xfe, 0x41, 13, 10]));
+  }, 45000);
+
+  it("keeps a customized skill intact when only an attachment was edited or added", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    select(a, ["studio", "office"]);
+    author(a);
+    const note = (m: Machine) => path.join(m.roots.agents, item, "notes", "readme.md");
+    write(note(a), "original\n");
+    await push(opts(a));
+    await pull(opts(b));
+    write(note(b), "personal\n");
+    write(path.join(path.dirname(bundled(b)), "custom.txt"), "personal\n");
+    select(a, ["studio"]);
+    await push(opts(a));
+    await pull(opts(b, { force: true }));
+    expect(read(skill(b))).toBe("shared\n");
+    expect(read(note(b))).toBe("personal\n");
+    expect(read(bundled(b))).toBe("built in\n");
+    expect(parseJsonc(read(lock(b))).skills[item]).toEqual({ version: "shared" });
+    expect(data(b).mcp.servers[item]).toBeUndefined();
+    await push(opts(b));
+    expect(
+      git(["show", `origin/main:_agents/${item}/notes/readme.md`], { cwd: repoDir(b.roots) })
+        .stdout,
+    ).toBe("original");
+  }, 45000);
+});
 
 describe("manifest rules", () => {
   const rules = parseRules(DEFAULT_MANIFEST);

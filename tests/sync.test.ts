@@ -13,6 +13,7 @@ import {
   settingsPath,
 } from "../src/core/settings.js";
 import { pull, push, status } from "../src/core/sync.js";
+import { measureCycle } from "../src/core/timings.js";
 
 /**
  * End-to-end coverage against a real git remote.
@@ -104,6 +105,117 @@ const tracked = (m: Machine): string =>
   execFileSync("git", ["ls-files"], { cwd: repo(m), encoding: "utf8" });
 
 describe("push and pull", () => {
+  it("retires the last shared skill without resurrecting it or removing local edits", async () => {
+    const a = makeMachine("owner");
+    const b = makeMachine("peer");
+    useMachine(a);
+    write(path.join(a.agents, "gone", "SKILL.md"), "shared\n");
+    write(path.join(a.agents, "edited", "SKILL.md"), "shared\n");
+    await push({ settings: settings() });
+    useMachine(b);
+    await pull({ settings: settings() });
+    write(path.join(b.agents, "mine", "SKILL.md"), "not yet pushed\n");
+    write(path.join(b.agents, "edited", "SKILL.md"), "my edit\n");
+    useMachine(a);
+    fs.rmSync(path.join(a.agents, "gone"), { recursive: true });
+    fs.rmSync(path.join(a.agents, "edited"), { recursive: true });
+    await push({ settings: settings() });
+    useMachine(b);
+    await pull({ settings: settings() });
+    expect(fs.existsSync(path.join(b.agents, "gone"))).toBe(false);
+    expect(read(path.join(b.agents, "edited", "SKILL.md"))).toBe("my edit\n");
+    expect(read(path.join(b.agents, "mine", "SKILL.md"))).toBe("not yet pushed\n");
+    await push({ settings: settings() });
+    expect(tracked(b)).not.toContain("_agents/gone/");
+  });
+
+  it("keeps scoped skills, files and MCP keys between two peers across a third peer's push", async () => {
+    const a = makeMachine("owner");
+    const b = makeMachine("outside");
+    const c = makeMachine("peer");
+    const own = settings({ machineAlias: "owner" });
+    const outside = settings({ machineAlias: "outside" });
+    const file = "opencode.jsonc";
+    const tool = path.join("desk", "SKILL.md");
+    useMachine(a);
+    write(
+      path.join(a.config, file),
+      `{\n// keep this\n"model":"a","mcp":{"servers":{"desk.tool":{"disabled":true}}}}\n`,
+    );
+    write(path.join(a.agents, tool), "desk\n");
+    write(path.join(a.config, "commands", "desk.md"), "desk\n");
+    await push({ settings: own });
+    write(
+      path.join(repo(a), "opencode-sync.policy.jsonc"),
+      JSON.stringify({
+        groups: { desks: ["owner", "peer"] },
+        scopes: {
+          work: {
+            machines: ["@desks"],
+            skills: ["desk"],
+            paths: ["commands/desk.md"],
+            keys: { [file]: [["mcp", "servers", "desk.tool"]] },
+          },
+        },
+      }),
+    );
+    await push({ settings: own });
+    useMachine(b);
+    await pull({ settings: outside });
+    const visible = read(path.join(b.config, file));
+    expect(visible).toContain("// keep this");
+    expect(visible).not.toContain("desk.tool");
+    expect(fs.existsSync(path.join(b.agents, tool))).toBe(false);
+    expect(fs.existsSync(path.join(b.config, "commands", "desk.md"))).toBe(false);
+    write(path.join(b.config, file), visible.replace('"a"', '"b"'));
+    await push({ settings: outside });
+    await pull({ settings: outside, force: true });
+    expect(read(path.join(b.config, file))).not.toContain("desk.tool");
+    useMachine(c);
+    await pull({ settings: settings({ machineAlias: "peer" }) });
+    expect(read(path.join(c.config, file))).toContain("desk.tool");
+    expect(read(path.join(c.config, file))).toContain('"b"');
+    expect(read(path.join(c.agents, tool))).toBe("desk\n");
+    expect(read(path.join(c.config, "commands", "desk.md"))).toBe("desk\n");
+  });
+
+  it("withdraws an existing skill and MCP registration, then restores them on rejoin", async () => {
+    const a = makeMachine("owner");
+    const b = makeMachine("peer");
+    const own = settings({ machineAlias: "owner" });
+    const peer = settings({ machineAlias: "peer" });
+    const tool = path.join("desk", "SKILL.md");
+    const file = "opencode.jsonc";
+    useMachine(a);
+    write(path.join(a.config, file), '{"mcp":{"servers":{"desk":{"disabled":true}}}}');
+    write(path.join(a.agents, tool), "original\n");
+    await push({ settings: own });
+    useMachine(b);
+    await pull({ settings: peer });
+    for (const joined of [false, true]) {
+      useMachine(a);
+      write(
+        path.join(repo(a), "opencode-sync.policy.jsonc"),
+        JSON.stringify({
+          scopes: {
+            desk: {
+              machines: joined ? ["owner", "peer"] : ["owner"],
+              skills: ["desk"],
+              keys: { [file]: [["mcp", "servers", "desk"]] },
+            },
+          },
+        }),
+      );
+      await push({ settings: own });
+      useMachine(b);
+      await pull({ settings: peer });
+      expect(fs.existsSync(path.join(b.agents, tool))).toBe(joined);
+      expect(read(path.join(b.config, file)).includes('"desk"')).toBe(joined);
+      await push({ settings: peer });
+      expect(tracked(b)).toContain("_agents/desk/SKILL.md");
+    }
+  });
+
   it("moves configuration from one machine to another", async () => {
     const a = makeMachine("a");
     useMachine(a);
@@ -138,10 +250,20 @@ describe("push and pull", () => {
     write(path.join(a.config, "opencode.jsonc"), "{}\n");
 
     await push({ settings: settings(), roots: getRoots() });
-    const again = await push({ settings: settings(), roots: getRoots() });
+    const records: string[] = [];
+    const again = await measureCycle(
+      (line) => records.push(line),
+      () => push({ settings: settings(), roots: getRoots() }),
+    );
 
     expect(again.changed).toBe(false);
     expect(again.message).toMatch(/up to date/i);
+    const cycle = JSON.parse(records[0]?.slice(6) ?? "{}");
+    expect(cycle.outcome).toBe("unchanged");
+    expect(cycle.git["ls-remote"].calls).toBe(1);
+    expect(cycle.git.fetch).toBeUndefined();
+    expect(cycle.git.push).toBeUndefined();
+    expect(records.join("")).not.toContain(sandbox);
   });
 
   it("propagates a deletion", async () => {
@@ -275,10 +397,62 @@ describe("push and pull", () => {
     const dry = await push({ settings: settings(), roots: getRoots(), dryRun: true });
     expect(dry.changed).toBe(true);
 
-    // A dry run must not create a commit; the branch still has no history.
-    const head = git(["rev-parse", "--verify", "HEAD"], { cwd: repo(a) });
-    expect(head.ok).toBe(false);
+    expect(fs.existsSync(repo(a))).toBe(false);
+    expect(git(["rev-parse", "--verify", "HEAD"], { cwd: remote }).ok).toBe(false);
   });
+
+  it("does not adopt or write out a remote on the first pull or push preview", async () => {
+    const a = makeMachine("owner");
+    useMachine(a);
+    write(path.join(a.config, "notes.md"), "remote");
+    write(path.join(a.agents, "shared", "SKILL.md"), "remote");
+    await push({ settings: settings(), roots: getRoots() });
+    const b = makeMachine("new");
+    useMachine(b);
+    write(path.join(b.config, "notes.md"), "local");
+    for (const action of [pull, push]) {
+      const result = await action({ settings: settings(), roots: getRoots(), dryRun: true });
+      expect(result.message).toContain("Would link");
+      expect(result.restartRequired).toBe(false);
+      expect(read(path.join(b.config, "notes.md"))).toBe("local");
+      expect(fs.readdirSync(b.agents)).toEqual([]);
+      expect(fs.existsSync(repo(b))).toBe(false);
+    }
+    await pull({ settings: settings(), roots: getRoots() });
+    expect(read(path.join(b.config, "notes.md"))).toBe("remote");
+  }, 30000);
+
+  it("isolates outgoing staging and incoming fetch from the linked checkout", async () => {
+    const a = makeMachine("owner");
+    useMachine(a);
+    write(path.join(a.config, "notes.md"), "remote");
+    await push({ settings: settings(), roots: getRoots() });
+    const b = makeMachine("second");
+    useMachine(b);
+    await pull({ settings: settings(), roots: getRoots() });
+    write(path.join(b.config, "other.md"), "new remote file");
+    await push({ settings: settings(), roots: getRoots() });
+    useMachine(a);
+    const r = repo(a);
+    write(path.join(a.config, "notes.md"), "mine");
+    write(path.join(r, "local.md"), "staged");
+    expect(git(["add", "local.md"], { cwd: r }).ok).toBe(true);
+    write(path.join(r, "local.md"), "unstaged");
+    const info = () => ({
+      head: git(["rev-parse", "HEAD", "origin/main"], { cwd: r }).stdout,
+      index: fs.readFileSync(path.join(r, ".git/index")),
+      fetch: fs.readFileSync(path.join(r, ".git/FETCH_HEAD")),
+      pending: read(path.join(r, "local.md")),
+      checkedOut: read(path.join(r, "notes.md")),
+    });
+    const before = info();
+    const args = { settings: settings(), roots: getRoots(), dryRun: true };
+    expect((await push(args)).files.map((f) => f.path)).toContain("notes.md");
+    expect((await pull(args)).files.map((f) => f.path)).toContain("other.md");
+    expect(info()).toEqual(before);
+    expect(read(path.join(a.config, "notes.md"))).toBe("mine");
+    expect(fs.existsSync(path.join(a.config, "other.md"))).toBe(false);
+  }, 30000);
 });
 
 describe("per-machine overrides", () => {
@@ -582,6 +756,56 @@ describe("status", () => {
 });
 
 describe("OpenCode 2 machine files", () => {
+  it("isolates runtime files in either direction including removed ancestors and force", async () => {
+    const a = makeMachine("a");
+    const b = makeMachine("b");
+    const local = [
+      "prompt-media/test.png",
+      "sync-trash/entry/data",
+      ".skill-upstream-snapshot.json",
+      ".autosync-state.json",
+      ".gemini-cli-check.json",
+      ".terminal-font-check.json",
+      "startup-sync-toast.json",
+      "latest/tui/tabs.json",
+      "misc/locks/session.lock",
+      "misc/pty/record",
+      "gemini-api-download/pending",
+    ];
+    useMachine(a);
+    write(path.join(a.config, "opencode.jsonc"), "{}\n");
+    for (const rel of local) write(path.join(a.state, rel), "machine-a");
+    write(path.join(a.state, "model.json"), "{}\n");
+    write(path.join(a.agents, "example", "SKILL.md"), "text\n");
+    write(path.join(a.agents, "example", "scratch", "pyvenv.cfg"), "marker\n");
+    write(path.join(a.agents, "example", "scratch", "payload"), "generated\n");
+    write(path.join(a.state, "kv.json"), "old-ui");
+    write(path.join(a.config, "tui.json"), "old-ui");
+    await push({ settings: settings() });
+    expect(tracked(a)).toContain("_state/kv.json");
+    expect(tracked(a)).not.toContain("scratch/");
+    for (const rel of local) expect(tracked(a)).not.toContain(`_state/${rel}`);
+    // A pre-upgrade peer still has a tracked media entry.
+    write(path.join(repo(a), "_state/prompt-media/test.png"), "old upload");
+    execFileSync("git", ["add", "-f", "_state/prompt-media/test.png"], { cwd: repo(a) });
+    execFileSync("git", ["commit", "-qm", "old files"], { cwd: repo(a) });
+    execFileSync("git", ["push", "-q", "origin", "main"], { cwd: repo(a) });
+    useMachine(b);
+    for (const rel of [...local, "kv.json"]) write(path.join(b.state, rel), "machine-b");
+    write(path.join(b.config, "tui.json"), "machine-b");
+    write(path.join(b.agents, "example", "cache", "pyvenv.cfg"), "machine-b");
+    const options = { settings: settings({ compatibility: { v2Only: true } }) };
+    for (const force of [false, true]) {
+      await pull({ ...options, force });
+      for (const rel of [...local, "kv.json"])
+        expect(read(path.join(b.state, rel))).toBe("machine-b");
+      expect(read(path.join(b.config, "tui.json"))).toBe("machine-b");
+      expect(read(path.join(b.agents, "example", "cache", "pyvenv.cfg"))).toBe("machine-b");
+      await push({ ...options, force });
+      for (const rel of local) expect(tracked(b)).not.toContain(`_state/${rel}`);
+      expect(read(path.join(repo(b), "_state/kv.json"))).toBe("old-ui");
+    }
+  }, 45000);
   it("never commits the service record, locks or per-machine histories", async () => {
     const a = makeMachine("a");
     useMachine(a);

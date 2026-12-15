@@ -2,10 +2,22 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
-## Unreleased
+## 4.1.0
+
+Upgrade all computers that share the repository before enabling item rules. Older clients do not enforce them. Native scheduling is opt-in and built from source.
+
+- Add independent `items.mcp` and `items.skills` audiences, literal names, nested groups and read-only `scope --machine` previews. Preserve JSONC comments, local-only copies, locks and disabled servers on membership changes.
+- Add an optional source-built Go scheduler and a versioned Node worker. Coalesce saves, skip idle worker launches, retry failed checks and reconcile missed events. The Node timer remains the default.
+- Record bounded, local cycle timings and Git call counts. Skip redundant network work when all three branch tips agree and there are no staged changes.
+- Add read-only `assess`, explicit compatibility settings and handover checks. Protect machine-local state, generated dependencies and edits made during a sync. Require an independent checkout when changing repository identity.
+- Scope skills, selected OpenCode keys, manifest patterns and extra paths to machine aliases or groups.
+- Reconcile skill deletions against the last completed sync, even when the last skill disappears. Retire unchanged copies into recovery and preserve local edits.
+- Run push and pull previews in a disposable checkout. A first-link preview no longer applies remote files, and a linked preview leaves the working tree, index and tracking refs alone.
+- Leave explicitly independent skill junctions under installer control. Respect byte-exact attachments during ownership checks and preserve individually reviewed, already tracked UI preferences in the optional fleet profile.
 
 ### CI
 - Run the test and installer matrices on Ubuntu and Windows only. macOS support in the CLI and plugin is unchanged.
+- Exercise the optional Go scheduler with the built CLI on both platforms and verify the packed entry points.
 
 ### Documentation
 - Added diagrams for the Git working copy, autosync decisions, local overrides and session transfer in both languages.

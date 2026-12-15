@@ -25,3 +25,8 @@ export * from "./scheduler.js";
 export * from "./update.js";
 export * from "./compare.js";
 export * from "./upstream.js";
+export * from "./assess.js";
+export * from "./scopes.js";
+export * from "./fleet.js";
+export * from "./structured.js";
+export * from "./worker.js";

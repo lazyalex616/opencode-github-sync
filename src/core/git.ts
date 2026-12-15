@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { childEnv } from "./env.js";
+import { startGitTimer } from "./timings.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -13,6 +14,10 @@ export interface GitResult {
 
 export interface GitOptions {
   cwd: string;
+  /** A path list for a synchronous command accepting --stdin. */
+  input?: string;
+  /** Keep leading whitespace and final newlines when a blob is the result. */
+  raw?: boolean;
   /** Allow git to prompt on the terminal. Off by default so we never hang. */
   interactive?: boolean;
   timeoutMs?: number;
@@ -44,16 +49,19 @@ const BASE_ARGS = ["-c", "core.quotepath=off"];
  * fails fast with an actionable message.
  */
 export function git(args: string[], options: GitOptions): GitResult {
+  const finish = startGitTimer(args[0]);
   try {
     const stdout = execFileSync("git", [...BASE_ARGS, ...args], {
       cwd: options.cwd,
+      input: options.input,
       encoding: "utf8",
       stdio: "pipe",
       timeout: options.timeoutMs ?? 0,
+      maxBuffer: 64 * 1024 * 1024,
       windowsHide: true,
       env: options.interactive ? childEnv() : childEnv(NO_PROMPT_ENV),
     });
-    return { ok: true, stdout: stdout.trim(), stderr: "", code: 0 };
+    return { ok: true, stdout: options.raw ? stdout : stdout.trim(), stderr: "", code: 0 };
   } catch (e: any) {
     return {
       ok: false,
@@ -61,10 +69,13 @@ export function git(args: string[], options: GitOptions): GitResult {
       stderr: String(e.stderr ?? e.message ?? "").trim(),
       code: typeof e.status === "number" ? e.status : null,
     };
+  } finally {
+    finish?.();
   }
 }
 
 export async function gitAsync(args: string[], options: GitOptions): Promise<GitResult> {
+  const finish = startGitTimer(args[0]);
   try {
     const { stdout, stderr } = await execFileAsync("git", [...BASE_ARGS, ...args], {
       cwd: options.cwd,
@@ -73,7 +84,12 @@ export async function gitAsync(args: string[], options: GitOptions): Promise<Git
       windowsHide: true,
       env: options.interactive ? childEnv() : childEnv(NO_PROMPT_ENV),
     });
-    return { ok: true, stdout: stdout.trim(), stderr: stderr.trim(), code: 0 };
+    return {
+      ok: true,
+      stdout: options.raw ? stdout : stdout.trim(),
+      stderr: stderr.trim(),
+      code: 0,
+    };
   } catch (e: any) {
     return {
       ok: false,
@@ -81,11 +97,16 @@ export async function gitAsync(args: string[], options: GitOptions): Promise<Git
       stderr: String(e.stderr ?? e.message ?? "").trim(),
       code: typeof e.code === "number" ? e.code : null,
     };
+  } finally {
+    finish?.();
   }
 }
 
 export function isGitRepo(dir: string): boolean {
-  return git(["rev-parse", "--is-inside-work-tree"], { cwd: dir }).stdout === "true";
+  // A parent repository is not the dedicated checkout. Running git add in
+  // a nested, uninitialized directory must not stage the parent's contents.
+  const result = git(["rev-parse", "--is-inside-work-tree", "--show-prefix"], { cwd: dir });
+  return result.ok && result.stdout === "true";
 }
 
 export function firstLine(text: string): string {

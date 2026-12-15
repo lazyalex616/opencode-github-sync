@@ -2,8 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureFile, writeIfDiffers } from "./fsx.js";
 import { type GitResult, git, isGitRepo, toGitError } from "./git.js";
+import { hostAlias } from "./host.js";
+import { checkIncomingLayout, hasLegacyWriter, layoutError } from "./layout.js";
+import { MACHINE_STATE_DIRS, MACHINE_STATE_FILES, retainedTuiFiles } from "./local-state.js";
+import { sharedManifestLines } from "./manifest.js";
 import { AGENTS_DIR, DATA_DIR, SESSIONS_DIR, STATE_DIR } from "./paths.js";
-import { OVERRIDES_FILE, SETTINGS_FILE } from "./settings.js";
+import { OVERRIDES_FILE, POLICY_FILE, SETTINGS_FILE, type Settings } from "./settings.js";
 
 /**
  * Files the sync repository must never track.
@@ -31,6 +35,7 @@ logs/
 ${DATA_DIR}/opencode.db
 ${DATA_DIR}/opencode.db-shm
 ${DATA_DIR}/opencode.db-wal
+${DATA_DIR}/db-meta.json
 ${DATA_DIR}/bin/
 ${DATA_DIR}/log/
 ${DATA_DIR}/tool-output/
@@ -38,23 +43,12 @@ ${DATA_DIR}/snapshot/
 ${DATA_DIR}/storage/session
 ${DATA_DIR}/storage/session_diff
 
-# Machine-local UI state and the autosync runtime state
-${STATE_DIR}/session.json
-${STATE_DIR}/opencode-sync-autosync.json
-${STATE_DIR}/opencode-sync-autosync.json.tmp
-
-# OpenCode 2 machine files: the background-service record (URL, pid and a
-# plaintext password, in both the config and the state directory), lock files
-# and per-machine histories
+# Machine-local UI state, service records, pasted media and maintenance
 /service.json
-${STATE_DIR}/service.json
-${STATE_DIR}/locks/
-${STATE_DIR}/**/locks/
+${[...MACHINE_STATE_FILES].map((name) => `${STATE_DIR}/**/${name}`).join("\n")}
+${[...MACHINE_STATE_DIRS].map((name) => `${STATE_DIR}/**/${name}/`).join("\n")}
 ${STATE_DIR}/**/*.lock
-${STATE_DIR}/pty/
 ${STATE_DIR}/latest/tui/
-${STATE_DIR}/prompt-history.jsonl
-${STATE_DIR}/frecency.jsonl
 
 # Empty directories recreated by OpenCode at runtime
 plugin/
@@ -96,23 +90,38 @@ export const UNTRACKED_MACHINE_FILES = [
 ];
 
 /** Same, for machine files that need a pattern rather than a fixed path (#13). */
-export const UNTRACKED_MACHINE_GLOBS = [`${STATE_DIR}/**/locks/**`, `${STATE_DIR}/**/*.lock`];
+export const UNTRACKED_MACHINE_GLOBS = [
+  ...[...MACHINE_STATE_FILES].map((name) => `${STATE_DIR}/**/${name}`),
+  ...[...MACHINE_STATE_DIRS]
+    .filter((name) => name !== ".git")
+    .map((name) => `${STATE_DIR}/**/${name}/**`),
+  `${STATE_DIR}/**/*.lock`,
+];
 
 /** Remove machine files from the index if a previous version committed them. */
-export function untrackMachineFiles(root: string): void {
-  git(
+export function untrackMachineFiles(
+  root: string,
+  preserveHistory = false,
+  settings?: Settings,
+): void {
+  // During adoption, leave any pre-existing excluded blob exactly at HEAD.
+  // Untracking a legacy peer's bytes is itself a repository-wide deletion.
+  const action =
+    preserveHistory && headCommit(root)
+      ? ["reset", "-q", "HEAD"]
+      : ["rm", "-r", "-q", "--cached", "--ignore-unmatch"];
+  const retained = preserveHistory ? [...retainedTuiFiles(root, settings)] : [];
+  const result = git(
     [
-      "rm",
-      "-r",
-      "-q",
-      "--cached",
-      "--ignore-unmatch",
+      ...action,
       "--",
       ...UNTRACKED_MACHINE_FILES.map((p) => `:(top,literal)${p}`),
       ...UNTRACKED_MACHINE_GLOBS.map((p) => `:(top,glob)${p}`),
+      ...retained.map((name) => `:(top,exclude,literal)${STATE_DIR}/latest/tui/${name}`),
     ],
     { cwd: root },
   );
+  if (!result.ok) throw toGitError("Exclude local runtime files", result);
 }
 
 /**
@@ -126,6 +135,7 @@ export const LOCAL_RUNTIME_PATHS = [
   `${DATA_DIR}/opencode.db`,
   `${DATA_DIR}/opencode.db-shm`,
   `${DATA_DIR}/opencode.db-wal`,
+  `${DATA_DIR}/db-meta.json`,
   `${DATA_DIR}/storage/session`,
   `${DATA_DIR}/storage/session_diff`,
   `${DATA_DIR}/tool-output`,
@@ -151,6 +161,8 @@ export function unstageLocalRuntimePaths(root: string): void {
 
 export interface EnsureRepoOptions {
   root: string;
+  preserveMetadata?: boolean;
+  agreedHead?: string;
   remote: string;
   branch: string;
   /**
@@ -192,10 +204,13 @@ export function writeRepoMetadata(root: string): void {
 export function initRepo(options: EnsureRepoOptions): RepoState {
   const { root, remote, branch } = options;
 
-  ensureFile(path.join(root, ".gitignore"), DEFAULT_GITIGNORE);
-  ensureFile(path.join(root, ".gitattributes"), DEFAULT_GITATTRIBUTES);
+  if (!options.preserveMetadata) {
+    ensureFile(path.join(root, ".gitignore"), DEFAULT_GITIGNORE);
+    ensureFile(path.join(root, ".gitattributes"), DEFAULT_GITATTRIBUTES);
+  }
 
-  git(["init", "-b", branch], { cwd: root });
+  const init = git(["init", "-b", branch], { cwd: root });
+  if (!init.ok) throw toGitError("Initialize sync checkout", init);
   const existingRemote = git(["remote", "get-url", "origin"], { cwd: root });
   if (existingRemote.ok) {
     if (existingRemote.stdout !== remote) {
@@ -208,11 +223,13 @@ export function initRepo(options: EnsureRepoOptions): RepoState {
 
   const fetched = git(["fetch", "origin", branch], { cwd: root });
   if (fetched.ok && git(["rev-parse", `origin/${branch}`], { cwd: root }).ok) {
+    checkIncomingLayout(root, `origin/${branch}`, options.agreedHead);
     if (options.adopt === "local") {
       git(["reset", "-q", `origin/${branch}`], { cwd: root });
     } else {
       options.beforeAdopt?.(root, `origin/${branch}`);
-      git(["reset", "--hard", `origin/${branch}`], { cwd: root });
+      const reset = git(["reset", "--hard", `origin/${branch}`], { cwd: root });
+      if (!reset.ok) throw toGitError("Initial checkout", reset);
     }
     git(["branch", `--set-upstream-to=origin/${branch}`, branch], { cwd: root });
     return "adopted";
@@ -229,13 +246,24 @@ function isMissingBranch(result: GitResult): boolean {
 }
 
 export function ensureRepo(options: EnsureRepoOptions): RepoState {
-  if (!isGitRepo(options.root)) return initRepo(options);
+  if (!options.agreedHead && hasLegacyWriter(options.root)) throw new Error(layoutError);
+  if (!isGitRepo(options.root)) {
+    if (fs.existsSync(path.join(options.root, ".git")))
+      throw new Error("Cannot verify sync checkout");
+    return initRepo(options);
+  }
+  if (options.agreedHead) checkIncomingLayout(options.root, "HEAD", options.agreedHead);
+  const branch = git(["symbolic-ref", "--short", "HEAD"], { cwd: options.root });
+  if (!branch.ok || branch.stdout !== options.branch)
+    throw new Error("Configured branch does not match the sync checkout");
   ensureGitIdentity(options.root);
   const remote = git(["remote", "get-url", "origin"], { cwd: options.root });
   if (!remote.ok) {
     git(["remote", "add", "origin", options.remote], { cwd: options.root });
   } else if (remote.stdout !== options.remote) {
-    git(["remote", "set-url", "origin", options.remote], { cwd: options.root });
+    // A changed destination must get a separate checkout and a fresh baseline;
+    // a previous clone's deletion evidence is invalid against the new remote.
+    throw new Error("Configured remote does not match the linked sync checkout");
   }
   return "ready";
 }
@@ -246,10 +274,15 @@ export function assertRemoteReachable(
   branch: string,
   operation: string,
   allowMissingBranch = false,
-): void {
+): string | undefined {
   const result = git(["ls-remote", "--exit-code", "origin", `refs/heads/${branch}`], { cwd: root });
-  if (result.ok) return;
-  if (allowMissingBranch && git(["ls-remote", "origin"], { cwd: root }).ok) return;
+  if (result.ok) {
+    const [id, ref] = result.stdout.split(/\s+/);
+    if (id && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id) && ref === `refs/heads/${branch}`)
+      return id;
+    throw new Error(`${operation}: invalid remote branch response`);
+  }
+  if (allowMissingBranch && result.code === 2) return undefined;
   throw toGitError(operation, result);
 }
 
@@ -285,7 +318,7 @@ export const REPO_DIRS = { DATA_DIR, STATE_DIR, AGENTS_DIR, SESSIONS_DIR };
  * commit makes the gap detectable. It lives in `.git/info/` because that is
  * per-clone, never tracked, and survives `reset --hard`.
  */
-function stageOutMarkPath(root: string): string {
+export function stageOutMarkPath(root: string): string {
   return path.join(root, ".git", "info", "opencode-sync-stage-out");
 }
 
@@ -295,10 +328,49 @@ export function headCommit(root: string): string | undefined {
 }
 
 export function readStageOutMark(root: string): string | undefined {
+  let hash: string;
   try {
-    return fs.readFileSync(stageOutMarkPath(root), "utf8").trim() || undefined;
+    hash = fs.readFileSync(stageOutMarkPath(root), "utf8").trim();
+  } catch (err: any) {
+    if (err.code === "ENOENT") return undefined;
+    throw err;
+  }
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(hash)) throw new Error("Invalid last applied commit");
+  return hash;
+}
+
+// A commit alone cannot prove that this clone ever applied a disabled tree,
+// or that it still belongs to the same machine. Keep evidence local to Git.
+interface Projection {
+  head: string;
+  machine: string;
+  named: boolean;
+  skills: boolean;
+  config: boolean;
+  policy: boolean;
+  manifest: string[];
+  shared: string[];
+  skipDirs: string[];
+}
+
+export function appliedProjection(root: string, mark?: string): Projection | undefined {
+  if (!mark) return;
+  try {
+    const data = JSON.parse(fs.readFileSync(`${stageOutMarkPath(root)}.json`, "utf8"));
+    if (
+      data?.head === mark &&
+      typeof data.machine === "string" &&
+      typeof data.named === "boolean" &&
+      Array.isArray(data.shared) &&
+      typeof data.policy === "boolean" &&
+      typeof data.skills === "boolean" &&
+      typeof data.config === "boolean" &&
+      Array.isArray(data.manifest) &&
+      Array.isArray(data.skipDirs)
+    )
+      return data;
   } catch {
-    return undefined;
+    /* Older or interrupted checkpoint: do not infer permission to delete. */
   }
 }
 
@@ -315,13 +387,29 @@ export function readStageOutMarkTime(root: string): number {
 }
 
 /** Record that the real directories now match HEAD. */
-export function writeStageOutMark(root: string): void {
+export function writeStageOutMark(root: string, settings?: Settings): void {
   const head = headCommit(root);
-  if (!head) return;
-  try {
-    fs.mkdirSync(path.dirname(stageOutMarkPath(root)), { recursive: true });
-    fs.writeFileSync(stageOutMarkPath(root), `${head}\n`);
-  } catch {
-    // Best effort: a missing mark only means one extra reconcile later.
+  if (!head) throw new Error("Cannot record an unknown HEAD");
+  const file = stageOutMarkPath(root);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const write = (target: string, text: string) => {
+    const tmp = `${target}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, target);
+  };
+  if (settings) {
+    const evidence: Projection = {
+      head,
+      machine: hostAlias(settings.machineAlias),
+      named: !!(process.env.OPENCODE_SYNC_HOST_ALIAS || settings.machineAlias),
+      skills: settings.includeSkills,
+      config: settings.categories.config,
+      policy: fs.existsSync(path.join(root, POLICY_FILE)),
+      manifest: settings.manifest,
+      shared: sharedManifestLines(root),
+      skipDirs: settings.guard.skipDirs,
+    };
+    write(`${file}.json`, JSON.stringify(evidence));
   }
+  write(file, `${head}\n`);
 }

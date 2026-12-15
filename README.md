@@ -48,6 +48,12 @@ opencode-sync
 
 [Autosync](./docs/setup.md#autosync) runs every five minutes by default, even with OpenCode closed. The [plugin](./docs/setup.md#opencode-plugin) pulls on startup.
 
+In 4.1, `opencode-sync push --dry-run` and `opencode-sync pull --dry-run` use a temporary checkout. You can preview the first link without replacing local files.
+
+Source builds also support an [optional Go companion](./docs/configuration.md#optional-native-scheduling). It watches for edits and checks the remote branch without starting Node for every unchanged poll. The same Node core handles the lock, Git and local recovery. Existing timer installations need no Go toolchain.
+
+Already tracking the OpenCode config directory itself in Git? Run `opencode-sync assess` for a [read-only inventory](./docs/configuration.md#assess-an-existing-worktree) before linking.
+
 <p align="center">
   <a href="./docs/images/en/08-autosync-decisions.png"><img src="./docs/images/en/08-autosync-decisions.png" width="880" alt="After 60 quiet seconds, autosync pushes and receives. During edits it only pulls if there are no pending changes, a previous write is recorded and the remote has updates. Otherwise it skips the run."></a>
 </p>
@@ -55,6 +61,20 @@ opencode-sync
 ## What gets shared
 
 Choose categories in **What to sync**. Run [`opencode-sync manifest`](./docs/configuration.md#manifest) to inspect file rules.
+
+Give each computer its own `machineAlias` in `machine.jsonc`. In the sync checkout's `opencode-sync.policy.jsonc`, choose audiences independently for any MCP and skill. This example shares a server on two desktops but keeps the same-named skill local:
+
+```jsonc
+{
+  "groups": { "desks": ["studio", "office"] },
+  "items": {
+    "mcp": { "design.tool": ["@desks"] },
+    "skills": { "design.tool": false, "notes": true }
+  }
+}
+```
+
+Preview with `opencode-sync scope --machine office`. Omit a name to inherit, use `true` for all eligible computers, `false` for independent copies, or a nonempty alias/group list. This does not start an MCP or install its executable. [Item rules](./docs/configuration.md#mcp-and-skill-audiences) narrow older `scopes` rules. Unchanged managed copies can be withdrawn to recovery; personal edits are protected. Git history remains readable to repository users. Upgrade every reader before relying on this policy.
 
 | Data | Default |
 | --- | :---: |

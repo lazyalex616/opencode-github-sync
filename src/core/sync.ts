@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type CategoryKey, disabledCategories, isDisabledPath } from "./categories.js";
 import {
   type Baseline,
@@ -10,6 +11,7 @@ import {
   pendingConfigChanges,
 } from "./configsync.js";
 import { type BridgePreference, bridgeCredentials } from "./credentials.js";
+import { type FleetAdapter, requireOwner } from "./fleet.js";
 import {
   type GitResult,
   git,
@@ -21,8 +23,10 @@ import {
 } from "./git.js";
 import { type GuardReport, LargeChangeError, evaluateGuard, writeLocalExcludes } from "./guard.js";
 import { commitMessage, hostAlias } from "./host.js";
-import { effectiveRules, listUnlisted } from "./manifest.js";
-import { ensureMigrated } from "./migrate.js";
+import { parseJsonc } from "./jsonc.js";
+import { checkIncomingLayout, checkLayout } from "./layout.js";
+import { compilePattern, effectiveRules, listUnlisted } from "./manifest.js";
+import { ensureMigrated, needsMigration } from "./migrate.js";
 import { loadOverrides } from "./overrides.js";
 import {
   type Roots,
@@ -32,6 +36,7 @@ import {
   getRoots,
   repoDir,
 } from "./paths.js";
+import { withPreviewCheckout } from "./preview.js";
 import { recoveryRoot } from "./recovery.js";
 import {
   LOCAL_RUNTIME_PATHS,
@@ -56,9 +61,18 @@ import {
   summarize,
   totalChanges,
 } from "./reporter.js";
+import {
+  type Restrictions,
+  previousRestrictions,
+  publicationScope,
+  restrictions,
+  restrictionsAt,
+  valueAt,
+} from "./scopes.js";
 import { exportSessions, importSessions } from "./sessions.js";
 import {
   DEFAULT_SETTINGS,
+  POLICY_FILE,
   type Settings,
   loadPolicy,
   loadSettings,
@@ -67,14 +81,17 @@ import {
 } from "./settings.js";
 import { sqliteAvailable } from "./sqlite.js";
 import { createStageContext, prunePluginCache, stageIn, stageOut } from "./stage.js";
+import { resolveStructured } from "./structured.js";
+import { timed } from "./timings.js";
 
 export interface SyncOptions {
+  fleet?: FleetAdapter;
   settings?: Settings;
   roots?: Roots;
   reporter?: Reporter;
   /** Overwrite the other side on conflict. */
   force?: boolean;
-  /** Compute the result without writing anything to the remote. */
+  /** Preview using a disposable checkout. Do not migrate, publish or apply. */
   dryRun?: boolean;
   /**
    * Called when a push exceeds the large-change limits. Return true to send it
@@ -83,6 +100,12 @@ export interface SyncOptions {
   confirmLarge?: (report: GuardReport) => boolean | Promise<boolean>;
   /** Skip the large-change guard entirely. */
   allowLarge?: boolean;
+  /** Scheduled runs can delay a real publication and recheck admission. */
+  beforePublish?: () => Promise<void>;
+  /** Run downloaded skill decisions only after the incoming audience is known. */
+  beforeSkills?: (scope: Restrictions) => void;
+  /** A scheduled receive checks for new local edits after its fetch. */
+  afterFetch?: () => void;
   /**
    * First push from a directory that is not a repository yet, against a
    * remote that already has history: `remote` (default) takes the remote
@@ -128,6 +151,8 @@ export const DEVICE_TRAILER = "Opencode-Sync-Device";
 const PUSH_RACE_RETRIES = 3;
 
 interface Context {
+  fleet?: FleetAdapter;
+  agreedHead?: string;
   root: string;
   branch: string;
   remote: string;
@@ -141,6 +166,13 @@ interface Context {
   disabled: CategoryKey[];
   /** Live config files as this run read them, for a safe write-out. */
   baseline?: Baseline;
+  sending?: Restrictions;
+  /** Last observed tip, also the lease for an explicit force. */
+  remoteTip?: string;
+  stagedHead?: string;
+  beforePublish?: SyncOptions["beforePublish"];
+  beforeSkills?: SyncOptions["beforeSkills"];
+  afterFetch?: SyncOptions["afterFetch"];
 }
 
 function configCtx(ctx: Context): ConfigSyncContext {
@@ -148,23 +180,43 @@ function configCtx(ctx: Context): ConfigSyncContext {
 }
 
 /** Bring the live config files into the working copy before git runs. */
-function configIn(ctx: Context, mirror: boolean): void {
+function configIn(ctx: Context, mirror: boolean, incoming?: Restrictions): void {
+  const mark = readStageOutMark(ctx.root);
+  ctx.sending = publicationScope(
+    restrictions(ctx.root, ctx.settings),
+    previousRestrictions(ctx.root, ctx.settings, mark),
+    incoming,
+  );
   const staged = configStageIn(
-    configCtx(ctx),
+    { ...configCtx(ctx), sending: ctx.sending, dryRun: ctx.dryRun },
     mirror ? "mirror" : "normal",
-    readStageOutMark(ctx.root),
+    mark,
   );
   ctx.baseline = staged.baseline;
 }
 
 /** Write the working copy's config files out to the live folder. */
 function configOut(ctx: Context, mode: StageOutMode, label?: string): void {
-  const result = configStageOut(configCtx(ctx), {
-    mode,
-    baseline: ctx.baseline,
-    mark: readStageOutMark(ctx.root),
-    label,
-  });
+  requireOwner(ctx.settings, ctx.fleet);
+  // This may be the first time we have seen the remote policy. Respect a
+  // newly disabled input immediately; never enable more during a transaction.
+  const fresh = loadSettings(ctx.roots.config);
+  const categories = { ...ctx.settings.categories };
+  for (const key of disabledCategories(fresh.categories)) categories[key] = false;
+  ctx.settings = {
+    ...ctx.settings,
+    categories,
+    includeSkills: ctx.settings.includeSkills && fresh.includeSkills,
+    includeState: ctx.settings.includeState && fresh.includeState,
+  };
+  const result = timed("writeOut", () =>
+    configStageOut(configCtx(ctx), {
+      mode,
+      baseline: ctx.baseline,
+      mark: readStageOutMark(ctx.root),
+      label,
+    }),
+  );
   if (result.written.length + result.deleted.length > 0) {
     ctx.reporter.detail(
       `Config: wrote ${result.written.length}, removed ${result.deleted.length} file(s) here`,
@@ -174,8 +226,15 @@ function configOut(ctx: Context, mode: StageOutMode, label?: string): void {
 
 function prepare(options: SyncOptions): Context {
   const roots = options.roots ?? getRoots();
-  ensureMigrated(roots);
+  if (options.dryRun) {
+    checkLayout(roots);
+    if (needsMigration(roots))
+      throw new SyncError("Dry runs cannot migrate a previous installation");
+  } else if (!options.fleet) ensureMigrated(roots);
   const settings = options.settings ?? loadSettings(roots.config);
+  const fleet = requireOwner(settings, options.fleet);
+  if (options.fleet && !fleet) throw new SyncError("The local fleet profile is not enabled");
+  if (fleet) checkLayout(roots, false, true);
   const remote = repoUrl(settings);
   if (!remote) {
     throw new SyncError(
@@ -185,6 +244,8 @@ function prepare(options: SyncOptions): Context {
   }
   return {
     root: repoDir(roots),
+    fleet,
+    agreedHead: fleet?.observe().handover.agreedHead,
     branch: repoBranch(settings),
     remote,
     settings,
@@ -194,6 +255,9 @@ function prepare(options: SyncOptions): Context {
     dryRun: options.dryRun ?? false,
     confirmLarge: options.confirmLarge,
     allowLarge: options.allowLarge ?? false,
+    beforePublish: options.beforePublish,
+    beforeSkills: options.beforeSkills,
+    afterFetch: options.dryRun ? undefined : options.afterFetch,
     disabled: disabledCategories(settings.categories),
   };
 }
@@ -208,6 +272,15 @@ function toChangedFiles(result: GitResult, excludeRuntime: boolean): ChangedFile
 
 export async function push(options: SyncOptions = {}): Promise<SyncResult> {
   const ctx = prepare(options);
+  if (ctx.dryRun) {
+    return withPreviewCheckout(ctx.root, ctx.branch, ctx.remote, (root) =>
+      preparePush({ ...ctx, root }, options.adopt),
+    );
+  }
+  return preparePush(ctx, options.adopt);
+}
+
+async function preparePush(ctx: Context, adopt = "remote"): Promise<SyncResult> {
   const { root, branch, reporter } = ctx;
 
   if (!fs.existsSync(ctx.roots.config)) {
@@ -215,31 +288,34 @@ export async function push(options: SyncOptions = {}): Promise<SyncResult> {
   }
   fs.mkdirSync(root, { recursive: true });
 
-  const adopt = options.adopt ?? "remote";
   const state = adoptRepo(ctx);
   let mirror = false;
-  if (state === "adopted" && !ctx.dryRun) {
+  if (state === "adopted") {
     if (adopt === "remote") {
+      if (ctx.dryRun) return firstLinkPreview(ctx, "push");
       // The repository's files win the first link. Listed config files are
       // written out (the replaced ones saved to recovery first), and the
       // mirrored trees too: staging this machine's old trees in would
       // otherwise publish every skill it lacks as a deletion.
       configOut(ctx, "adopt", "first-push");
       stageOut(createStageContext(root, ctx.settings, reporter, false, ctx.roots));
-      writeStageOutMark(root);
+      ctx.fleet?.afterApply();
+      writeStageOutMark(root, ctx.settings);
     } else {
       // This machine wins: its listed files replace the repository's.
       mirror = true;
     }
   }
-  assertRemoteReachable(root, branch, "Push", true);
-  writeRepoMetadata(root);
+  const remoteTip = assertRemoteReachable(root, branch, "Push", true);
+  if (ctx.agreedHead && !remoteTip) throw new SyncError("Missing fleet handover branch");
+  ctx.remoteTip = remoteTip;
+  if (!ctx.settings.compatibility?.preserveMetadata) writeRepoMetadata(root);
   writeLocalExcludes(root, ctx.settings.guard?.skipDirs ?? []);
 
-  return await runPush(ctx, mirror);
+  return await runPush(ctx, mirror, remoteTip);
 }
 
-async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
+async function runPush(ctx: Context, mirror: boolean, remoteTip?: string): Promise<SyncResult> {
   const { root, branch, reporter } = ctx;
 
   // A previous run that integrated remote commits but stopped before writing
@@ -248,39 +324,100 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
   // nothing is known, and writing out here would resurrect local deletions.
   const mark = readStageOutMark(root);
   const head = headCommit(root);
-  if (!ctx.dryRun && mark && head && mark !== head) {
+  let incoming: Restrictions | undefined;
+  if (remoteTip && remoteTip !== head) {
+    const fetched = git(["fetch", "origin", branch], { cwd: root });
+    if (!fetched.ok) throw toGitError("Check incoming scope", fetched);
+    checkIncomingLayout(root, `origin/${branch}`, ctx.agreedHead);
+    incoming = restrictionsAt(root, ctx.settings, `origin/${branch}`);
+    if (
+      ctx.force &&
+      (incoming.keys.size ||
+        incoming.skills.size ||
+        incoming.paths.length ||
+        incoming.extraPaths.size ||
+        fs.existsSync(path.join(root, POLICY_FILE)))
+    ) {
+      throw new SyncError("The scoped branch has moved. Reconcile before a forced publication.");
+    }
+  }
+  if (mark && head && mark !== head) {
+    if (ctx.dryRun) {
+      return done("push", true, emptySummary(), [], "Would finish an earlier write-out first");
+    }
     reporter.step("Writing out changes from an earlier sync");
     configOut(ctx, "lagging");
     stageOut(createStageContext(root, ctx.settings, reporter, false, ctx.roots));
-    writeStageOutMark(root);
+    ctx.fleet?.afterApply();
+    writeStageOutMark(root, ctx.settings);
   }
 
   reporter.step("Staging local files");
+  if (!ctx.dryRun) requireOwner(ctx.settings, ctx.fleet)?.beforeStage();
   await bridge(ctx, "database");
-  configIn(ctx, mirror || ctx.force);
-  stageIn(createStageContext(root, ctx.settings, reporter, ctx.force, ctx.roots));
+  timed("stageIn", () => {
+    configIn(ctx, mirror || ctx.force, incoming);
+    if (!ctx.dryRun && ctx.sending) ctx.beforeSkills?.(ctx.sending);
+    stageIn({
+      ...createStageContext(root, ctx.settings, reporter, ctx.force, ctx.roots),
+      sending: ctx.sending,
+    });
+  });
 
-  const sessions = await maybeExportSessions(ctx);
+  const sessions = ctx.dryRun ? undefined : await maybeExportSessions(ctx);
 
-  git(["add", "-A"], { cwd: root });
+  const added = git(["add", "-A"], { cwd: root });
+  if (!added.ok) throw toGitError("Stage", added);
   unstageLocalRuntimePaths(root);
-  untrackMachineFiles(root);
+  untrackMachineFiles(root, ctx.settings.compatibility?.preserveMetadata, ctx.settings);
   untrackPolicyDisabled(ctx);
 
   const staged = git(["diff", "--cached", "--name-status"], { cwd: root });
+  if (!staged.ok) throw toGitError("Read staged changes", staged);
   const files = toChangedFiles(staged, true);
   const summary = summarize(files);
 
   if (files.length === 0) {
+    if (
+      head &&
+      !remoteTip &&
+      !git(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], { cwd: root }).ok
+    ) {
+      if (ctx.dryRun) return done("push", false, summary, [], "Initial commit pending", sessions);
+      await ctx.beforePublish?.();
+      const integrated = pushBranch(ctx);
+      await finishPush(ctx, integrated || !mark);
+      return done(
+        "push",
+        true,
+        summary,
+        [],
+        "Published pending initial commit",
+        sessions,
+        integrated,
+      );
+    }
+    // An exact match on all three tips needs no fetch and no rev-list pair.
+    if (
+      head &&
+      remoteTip === head &&
+      git(["rev-parse", "--verify", `refs/remotes/origin/${branch}`], { cwd: root }).stdout === head
+    ) {
+      if (!ctx.dryRun) writeStageOutMark(root, ctx.settings);
+      return done("push", false, summary, [], "Already up to date", sessions);
+    }
     // No file changes, but a previous push may have failed after committing.
-    git(["fetch", "origin", branch], { cwd: root });
+    if (!incoming) {
+      const fetched = git(["fetch", "origin", branch], { cwd: root });
+      if (!fetched.ok) throw toGitError("Refresh before push", fetched);
+    }
     const ahead = countCommits(root, `origin/${branch}..HEAD`);
     const behind = countCommits(root, `HEAD..origin/${branch}`);
     if (ahead > 0) {
       if (ctx.dryRun) {
         return done(
           "push",
-          false,
+          true,
           summary,
           files,
           `${ahead} local commit(s) waiting to be pushed`,
@@ -288,6 +425,7 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
         );
       }
       reporter.step(`Pushing ${ahead} pending commit(s)`);
+      await ctx.beforePublish?.();
       const integrated = pushBranch(ctx);
       await finishPush(ctx, integrated);
       return done(
@@ -300,7 +438,9 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
         integrated,
       );
     }
-    if (behind > 0 && !ctx.dryRun) {
+    if (behind > 0) {
+      if (ctx.dryRun)
+        return done("push", true, summary, files, `Would receive ${behind} remote commit(s)`);
       // Nothing of ours to send, but other machines have published. HEAD is an
       // ancestor of the remote, so this is a fast-forward that cannot rewrite
       // anything — and the result must reach the real directories, or the next
@@ -319,7 +459,7 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
         true,
       );
     }
-    if (!ctx.dryRun) writeStageOutMark(root);
+    if (!ctx.dryRun) writeStageOutMark(root, ctx.settings);
     return done("push", false, summary, files, "Already up to date", sessions);
   }
 
@@ -329,7 +469,12 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
     : firstPushGuard(
         root,
         branch,
-        evaluateGuard(root, files, ctx.settings.guard ?? DEFAULT_SETTINGS.guard),
+        evaluateGuard(
+          root,
+          files,
+          ctx.settings.guard ?? DEFAULT_SETTINGS.guard,
+          ctx.settings.compatibility?.registeredInstalls,
+        ),
       );
   if (ctx.dryRun) {
     const result = done(
@@ -353,19 +498,19 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
     }
   }
 
+  await ctx.beforePublish?.();
   const alias = hostAlias(ctx.settings.machineAlias);
   const commit = git(
     ["commit", "-m", commitMessage("sync", alias), "-m", `${DEVICE_TRAILER}: ${alias}`],
     { cwd: root },
   );
   if (!commit.ok) throw toGitError("Commit", commit);
-  // The commit was built from this machine's directories, so they match it.
-  // If the rebase or the network push below fails, the next run sees the mark
-  // trailing HEAD and writes the integrated tree out before staging again.
-  writeStageOutMark(root);
+  // The committed policy can add or withdraw items even without a rebase.
+  // Keep the previous checkpoint until every projection has succeeded.
+  ctx.stagedHead = headCommit(root);
 
   const integrated = pushBranch(ctx);
-  await finishPush(ctx, integrated);
+  await finishPush(ctx, integrated || files.some((f) => f.path === POLICY_FILE));
   return done(
     "push",
     true,
@@ -382,18 +527,22 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
  *
  * When the push integrated other machines' commits, the merged tree is written
  * out. Local work is already committed at this point (stage in → commit →
- * rebase), so this only adds what arrived; skills are never deleted here.
+ * rebase). Unchanged skill files deleted upstream move to local recovery.
  * Overrides are re-applied by `push()` itself once this returns.
  */
 async function finishPush(ctx: Context, integrated: boolean): Promise<void> {
   if (integrated) {
-    ctx.reporter.step("Writing out changes from other machines");
+    ctx.reporter.step("Applying changes to this machine");
     configOut(ctx, "normal");
-    stageOut(createStageContext(ctx.root, ctx.settings, ctx.reporter, false, ctx.roots));
+    stageOut({
+      ...createStageContext(ctx.root, ctx.settings, ctx.reporter, false, ctx.roots),
+      stagedHead: ctx.stagedHead,
+    });
     await bridge(ctx, "file");
     await maybeImportSessions(ctx);
+    ctx.fleet?.afterApply();
   }
-  writeStageOutMark(ctx.root);
+  writeStageOutMark(ctx.root, ctx.settings);
 }
 
 /**
@@ -411,6 +560,7 @@ export function integrateRemote(
   root: string,
   branch: string,
   reporter: Reporter = silentReporter,
+  structuralMerge = false,
 ): void {
   const rebase = git(["pull", "--rebase", "origin", branch], { cwd: root });
   if (rebase.ok) return;
@@ -428,6 +578,10 @@ export function integrateRemote(
     return;
   }
   const mergePaths = conflictedPaths(root);
+  if (structuralMerge && resolveStructured(root, mergePaths, true)) {
+    reporter.step(`Merged independent settings in ${mergePaths.join(", ")}`);
+    return;
+  }
   git(["merge", "--abort"], { cwd: root });
   const paths = mergePaths.length > 0 ? mergePaths : rebasePaths;
   throw new SyncError(
@@ -448,13 +602,57 @@ function rebaseInProgress(root: string): boolean {
 
 /** Paths a stopped rebase or merge is stuck on. Read before aborting. */
 function conflictedPaths(root: string): string[] {
-  const result = git(["diff", "--name-only", "--diff-filter=U"], { cwd: root });
-  return result.ok
-    ? result.stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter(Boolean)
-    : [];
+  const result = git(["diff", "--name-only", "-z", "--diff-filter=U"], { cwd: root, raw: true });
+  return result.ok ? result.stdout.split("\0").filter(Boolean) : [];
+}
+
+// The checkout can also contain old pending commits, manual edits or a stash
+// restored after a concurrent change of membership. Recheck the actual tree
+// about to be published, including after every rebase, not just the live files.
+function checkPublication(ctx: Context) {
+  const { root, branch } = ctx;
+  const base = `origin/${branch}`;
+  checkIncomingLayout(root, base, ctx.agreedHead);
+  const scope = publicationScope(
+    restrictions(root, ctx.settings),
+    ctx.sending,
+    restrictionsAt(root, ctx.settings, base),
+  );
+  if (!scope.skills.size && !scope.keys.size && !scope.paths.length && !scope.extraPaths.size)
+    return;
+  const changes = git(["diff", "--name-only", "-z", "--no-renames", base, "HEAD"], { cwd: root });
+  if (!changes.ok) throw toGitError("Verify restricted changes", changes);
+  const patterns = scope.paths.map(compilePattern);
+  for (const file of changes.stdout.split("\0").filter(Boolean)) {
+    const skill =
+      /^_agents\/([^/]+)\//.exec(file)?.[1] ?? /^_upstream\/(.+)\.json$/.exec(file)?.[1];
+    const fail = () => {
+      throw new SyncError(
+        `Pending changes to a restricted item in ${file}. Resolve the local change before publishing.`,
+      );
+    };
+    if ((skill && scope.skills.has(skill)) || patterns.some((p) => p.test(file))) fail();
+    const paths =
+      file === "_agents/.skill-lock.json"
+        ? [...scope.skills].flatMap((name) => [
+            ["skills", name],
+            ["dismissed", name],
+          ])
+        : scope.keys.get(file);
+    if (!paths?.length) continue;
+    const at = (ref: string) => {
+      const tree = git(["ls-tree", ref, "--", file], { cwd: root });
+      if (!tree.ok) throw toGitError("Check restricted file", tree);
+      if (!tree.stdout) return {};
+      const value = git(["show", `${ref}:${file}`], { cwd: root });
+      if (!value.ok) throw toGitError("Read restricted file", value);
+      return parseJsonc(value.stdout);
+    };
+    const before = at(base);
+    const after = at("HEAD");
+    for (const key of paths)
+      if (!isDeepStrictEqual(valueAt(before, key), valueAt(after, key))) fail();
+  }
 }
 
 /** Push the branch. Returns true when a rebase integrated remote commits. */
@@ -463,6 +661,7 @@ function pushBranch(ctx: Context): boolean {
 
   const hasRemoteBranch = git(["rev-parse", `origin/${branch}`], { cwd: root }).ok;
   if (!hasRemoteBranch) {
+    requireOwner(ctx.settings, ctx.fleet);
     const result = git(["push", "-u", "origin", branch], { cwd: root });
     if (!result.ok) {
       if (isRejected(result)) {
@@ -477,16 +676,16 @@ function pushBranch(ctx: Context): boolean {
   }
 
   if (force) {
-    // Refresh the tracking ref first. `--force-with-lease` compares against the
-    // local idea of the remote, so a stale ref makes it refuse the very
-    // overwrite the user explicitly asked for.
-    if (git(["fetch", "origin", branch], { cwd: root }).ok) {
-      const behind = countCommits(root, `HEAD..origin/${branch}`);
-      if (behind > 0) {
-        reporter.warn(`Overwriting ${behind} remote commit(s) that this machine does not have`);
-      }
-    }
-    const result = git(["push", "--force-with-lease", "origin", branch], { cwd: root });
+    checkPublication(ctx);
+    requireOwner(ctx.settings, ctx.fleet);
+    // Never refresh a lease past the policy and tree approved at stage-in.
+    const behind = countCommits(root, `HEAD..origin/${branch}`);
+    if (behind > 0)
+      reporter.warn(`Overwriting ${behind} remote commit(s) that this machine does not have`);
+    const result = git(
+      ["push", `--force-with-lease=refs/heads/${branch}:${ctx.remoteTip ?? ""}`, "origin", branch],
+      { cwd: root },
+    );
     if (!result.ok) throw toGitError("Force push", result);
     assertPushLanded(root, branch, "Force push");
     return false;
@@ -497,11 +696,12 @@ function pushBranch(ctx: Context): boolean {
   let integrated = false;
   for (let attempt = 1; ; attempt++) {
     const before = headCommit(root);
-    integrateRemote(root, branch, reporter);
+    integrateRemote(root, branch, reporter, ctx.settings.compatibility?.structuralMerge);
     // The rebase moves HEAD only when it replayed local commits onto new
     // remote ones; an unchanged HEAD means nothing arrived.
     if (headCommit(root) !== before) integrated = true;
-
+    checkPublication(ctx);
+    requireOwner(ctx.settings, ctx.fleet);
     const result = git(["push", "origin", branch], { cwd: root });
     if (result.ok) break;
     if (!isRejected(result)) throw toGitError("Push", result);
@@ -523,7 +723,7 @@ function pushBranch(ctx: Context): boolean {
  */
 function firstPushGuard(root: string, branch: string, report: GuardReport): GuardReport {
   if (git(["rev-parse", "--verify", `origin/${branch}`], { cwd: root }).ok) return report;
-  return { ...report, reasons: report.reasons.filter((r) => r === "file") };
+  return { ...report, reasons: report.reasons.filter((r) => r === "file" || r === "install") };
 }
 
 /**
@@ -567,8 +767,26 @@ function untrackPolicyDisabled(ctx: Context): void {
 
 export async function pull(options: SyncOptions = {}): Promise<SyncResult> {
   const ctx = prepare(options);
+  if (ctx.dryRun) {
+    return withPreviewCheckout(ctx.root, ctx.branch, ctx.remote, (root) =>
+      runPull({ ...ctx, root }),
+    );
+  }
   fs.mkdirSync(ctx.root, { recursive: true });
   return await runPull(ctx);
+}
+
+function firstLinkPreview(ctx: Context, action: "push" | "pull"): SyncResult {
+  const tree = git(["ls-files", "-z"], { cwd: ctx.root, raw: true });
+  if (!tree.ok) throw toGitError("Preview first link", tree);
+  const count = tree.stdout.split("\0").filter(Boolean).length;
+  return done(
+    action,
+    true,
+    emptySummary(),
+    [],
+    `Would link the existing repository (${count} tracked files) before syncing`,
+  );
 }
 
 async function runPull(ctx: Context): Promise<SyncResult> {
@@ -585,6 +803,7 @@ async function runPull(ctx: Context): Promise<SyncResult> {
         "The sync repository is empty — push from another machine first.",
       );
     }
+    if (ctx.dryRun) return firstLinkPreview(ctx, "pull");
     configOut(ctx, force ? "force" : "adopt", "first-pull");
     stageOut(createStageContext(root, ctx.settings, reporter, force, ctx.roots));
     await bridge(ctx, "file");
@@ -602,11 +821,13 @@ async function runPull(ctx: Context): Promise<SyncResult> {
     );
   }
 
-  ensureRepo({ root, remote: ctx.remote, branch });
+  ensureRepo({ root, remote: ctx.remote, branch, agreedHead: ctx.agreedHead });
 
   reporter.step("Fetching from GitHub");
   const fetched = git(["fetch", "origin", branch], { cwd: root });
   if (!fetched.ok) throw toGitError("Fetch", fetched);
+  ctx.afterFetch?.();
+  checkIncomingLayout(root, `origin/${branch}`, ctx.agreedHead);
 
   const ahead = countCommits(root, `origin/${branch}..HEAD`);
   if (!force && ahead > 0) {
@@ -623,7 +844,10 @@ async function runPull(ctx: Context): Promise<SyncResult> {
     // Settle that here; without a recorded mark nothing is known.
     const mark = readStageOutMark(root);
     const head = headCommit(root);
-    if (!ctx.dryRun && mark && head && mark !== head) {
+    if (mark && head && mark !== head) {
+      if (ctx.dryRun) {
+        return done("pull", true, emptySummary(), [], "Would finish an earlier write-out first");
+      }
       reporter.step("Writing out changes from an earlier sync");
       configOut(ctx, "lagging");
       stageOut(createStageContext(root, ctx.settings, reporter, false, ctx.roots));
@@ -645,12 +869,16 @@ async function runPull(ctx: Context): Promise<SyncResult> {
 
   // Local config edits go into the working copy first, so the stash below
   // carries them across the reset exactly like 3.x carried worktree edits.
-  if (!ctx.dryRun) configIn(ctx, false);
+  if (!ctx.dryRun) configIn(ctx, false, restrictionsAt(root, ctx.settings, `origin/${branch}`));
 
   let files: ChangedFile[] = [];
   let summary = emptySummary();
   const stashed = ctx.dryRun ? false : prepareWorktree(ctx);
   const nameStatus = git(["diff", "--name-status", "HEAD", `origin/${branch}`], { cwd: root });
+  if (!nameStatus.ok) {
+    if (stashed) restoreStash(ctx);
+    throw toGitError("Compare incoming files", nameStatus);
+  }
   files = toChangedFiles(nameStatus, true).filter((f) => !isDisabledPath(f.path, ctx.disabled));
   summary = summarize(files);
 
@@ -671,7 +899,7 @@ async function runPull(ctx: Context): Promise<SyncResult> {
   }
   if (stashed) restoreStash(ctx);
 
-  configOut(ctx, force ? "force" : "normal", "force-pull");
+  configOut(ctx, force ? "force" : "normal", force ? "force-pull" : undefined);
   stageOut(createStageContext(root, ctx.settings, reporter, force, ctx.roots));
   await bridge(ctx, "file");
   const sessions = await maybeImportSessions(ctx);
@@ -691,7 +919,8 @@ async function runPull(ctx: Context): Promise<SyncResult> {
 
 /** Record the write-out and clean up caches after a pull. */
 function finishPull(ctx: Context): void {
-  writeStageOutMark(ctx.root);
+  ctx.fleet?.afterApply();
+  writeStageOutMark(ctx.root, ctx.settings);
   const pruned = prunePluginCache(ctx.roots.config, ctx.roots.cache);
   if (pruned > 0) ctx.reporter.detail(`Removed ${pruned} stale plugin package(s) from the cache`);
 }
@@ -706,15 +935,19 @@ function finishPull(ctx: Context): void {
 function prepareWorktree(ctx: Context): boolean {
   const { root, force } = ctx;
 
-  git(["add", "-A"], { cwd: root });
+  const staged = git(["add", "-A"], { cwd: root });
+  if (!staged.ok) throw toGitError("Stage before pull", staged);
   unstageLocalRuntimePaths(root);
 
-  const hasStaged = git(["diff", "--cached", "--stat"], { cwd: root }).stdout.length > 0;
+  const diff = git(["diff", "--cached", "--stat"], { cwd: root });
+  if (!diff.ok) throw toGitError("Check work before pull", diff);
+  const hasStaged = diff.stdout.length > 0;
   const untracked = git(
     ["ls-files", "--others", "--exclude-standard", "--", ".", ...excludePathspecs()],
     { cwd: root },
   );
-  const hasUntracked = untracked.ok && untracked.stdout.length > 0;
+  if (!untracked.ok) throw toGitError("List local files", untracked);
+  const hasUntracked = untracked.stdout.length > 0;
   if (!hasStaged && !hasUntracked) return false;
 
   git(["reset", "HEAD"], { cwd: root });
@@ -728,7 +961,8 @@ function prepareWorktree(ctx: Context): boolean {
     return false;
   }
 
-  git(["add", "-A"], { cwd: root });
+  const restaged = git(["add", "-A"], { cwd: root });
+  if (!restaged.ok) throw toGitError("Stage for stash", restaged);
   unstageLocalRuntimePaths(root);
   const stash = git(
     [
@@ -749,8 +983,20 @@ function prepareWorktree(ctx: Context): boolean {
 
 function restoreStash(ctx: Context): void {
   const { root } = ctx;
+  const stash = git(["rev-parse", "--verify", "stash@{0}"], { cwd: root });
   const pop = git(["stash", "pop"], { cwd: root });
   if (pop.ok) return;
+  if (
+    ctx.settings.compatibility?.structuralMerge &&
+    resolveStructured(root, conflictedPaths(root), false)
+  ) {
+    if (
+      stash.ok &&
+      git(["rev-parse", "--verify", "stash@{0}"], { cwd: root }).stdout === stash.stdout
+    )
+      git(["stash", "drop", "stash@{0}"], { cwd: root });
+    return;
+  }
 
   // A conflicting pop leaves the stash in place and the worktree half-merged.
   // A half-merged opencode.jsonc stops OpenCode from starting, so reset to a
@@ -933,12 +1179,20 @@ function countShards(root: string): number {
  * here; the config folder is written separately, with recovery copies.
  */
 function adoptRepo(ctx: Context): RepoState {
-  return ensureRepo({ root: ctx.root, remote: ctx.remote, branch: ctx.branch, adopt: "remote" });
+  return ensureRepo({
+    root: ctx.root,
+    remote: ctx.remote,
+    branch: ctx.branch,
+    adopt: "remote",
+    preserveMetadata: ctx.settings.compatibility?.preserveMetadata,
+    agreedHead: ctx.agreedHead,
+  });
 }
 
 function countCommits(root: string, range: string): number {
   const result = git(["rev-list", "--count", range], { cwd: root });
-  return result.ok ? Number(result.stdout) || 0 : 0;
+  if (!result.ok || !/^\d+$/.test(result.stdout)) throw toGitError("Count commits", result);
+  return Number(result.stdout);
 }
 
 function done(

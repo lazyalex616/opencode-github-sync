@@ -41,6 +41,8 @@ opencode-sync manifest local-exclude agents/personal.md
 
 ## Shared policy and local settings
 
+Scheduled passes append a `cycle` JSON record to the rotating local autosync log. Compare `outcome` (`blocked`, `unchanged`, `changed`, `failed`), `elapsedMs`, `phasesMs` and `git` call counts. Time waiting for a publication slot is not CPU time. Git durations overlap the phases that invoke Git; do not add them together. With no staged changes and matching local, tracking and remote heads, expect one `ls-remote` and no `fetch` or `push`.
+
 Edit `opencode-sync.policy.jsonc` in the working copy and push to share defaults. For example, this policy leaves state on each computer and installs downloaded skills from their sources.
 
 ```jsonc
@@ -68,6 +70,40 @@ The large-change guard pauses a push above these limits. Only the per-file limit
 | `guard.maxFileBytes` | 2 MiB per file |
 
 `guard.skipDirs` defaults to `node_modules`, `.venv`, `venv`, `__pycache__`, `dist` and `.cache`.
+
+## Optional native scheduling
+
+Existing installations use `autosync.scheduler: "timer"` (also the default when omitted). To try native scheduling in an **already linked, separate checkout**, set `"autosync": {"enabled":true,"scheduler":"native","settleSeconds":30}` in the local `machine.jsonc`. The timer will decline work. The CLI and plugin keep using the same transaction lock. The remote policy cannot opt a machine in.
+
+From a source checkout with Node, Git and Go 1.23 or later, run `npm run build` and `npm run build:native`. Invoke the printed executable with `-cli <absolute path to dist/cli/index.js>`; `-node <absolute path to node>` is optional. `-once` runs one bounded startup transaction **including real synchronization**. Without it the process watches until stopped. No daemon, task or native executable is installed by npm. Windows builds use the GUI subsystem and suppress child consoles. To fall back, stop the companion, restore `"scheduler":"timer"` and use the existing OS timer (`opencode-sync autosync enable` if it was never installed).
+
+Protocol 1 uses a bounded JSON request on stdin and one reply per worker. After a read-only plan, startup, settled edits, changed refs, due maintenance and a 15-minute backstop can wake Node. A 60-second remote check uses `git ls-remote` on the local checkout's `origin`. If a configured proxy is not available in the launch environment (`OPENCODE_SYNC_PROXY` or HTTPS proxy), Node handles remote work at the backstop. Busy, paused, unconfirmed or failed runs retain pending work. A worker rechecks the 50-second send/receive floors and waits for a stagger slot only for a native publication. The companion reports counts, not filenames or command lines. Run `go test ./...` and `go vet ./...` in `companion/`; set `SYNC_TEST_CLI` to the built absolute CLI path to include the temporary local-remote integration test.
+
+## MCP and skill audiences
+
+Set `machineAlias` separately in each computer's `machine.jsonc`. In `opencode-sync.policy.jsonc` at the root of the sync checkout, `{"items":{"mcp":{"preview":["studio"]},"skills":{"preview":false}}}` shares the server with `studio` and keeps each computer's skill independent. Names are literal, including `.` and `@`. For several machines, use a group:
+
+```jsonc
+{
+  "groups": { "design": ["studio", "office"] },
+  "items": {
+    "mcp": { "layout.preview": ["@design"], "personal": false },
+    "skills": { "render": ["studio"], "writing": true }
+  }
+}
+```
+
+Omit an entry to inherit existing rules. `true` permits all otherwise eligible machines, `false` leaves independent copies alone, and a nonempty list selects machines or `@groups`. Existing scope restrictions and disabled categories still apply. A group can reference another group but not itself. Machines outside a selection do not upload missing entries as deletions. Previously applied, unchanged copies can be withdrawn to recovery. A different local value stays local. The rule distributes configuration, not access to Git history. MCP `disabled` remains independent. No server package is installed or started by a rule.
+
+`opencode-sync scope` explains explicit item rules for the local alias. `opencode-sync scope --machine office` previews those rules as `office` without changing the machine, staging files or exposing server commands. `targets` lists eligible aliases after group expansion and legacy item limits (`null`: all, `[]`: none). `reason` includes local category switches from the computer running the preview. File manifest filters still apply. Keep the previous `scopes` syntax for arbitrary keys, paths or extra files. Upgrade every reader before introducing new policy keys.
+
+The older form `{"scopes":{"design":{"machines":["studio"],"skills":["render"],"keys":{"opencode.jsonc":[["mcp","servers","layout.preview"]]},"paths":["commands/design/"],"extraPaths":[".tool/design.json"]}}}` still works. Use unsigned patterns for `paths` and exact entries for `extraPaths`. Repeated, identical legacy selectors take the union of aliases. The explicit item audience further restricts it. A stale scoped force-push is refused. On rejoining, a conflicting independent local value needs a decision rather than being silently published.
+
+## Assess an existing worktree
+
+`opencode-sync assess` reads the local index, counts pending edits, reports uncovered roots, proposed manifest lines, legacy mirrors and possible competing writers. It compares against the separate checkout if present. It does not fetch, modify the index, migrate, run maintenance or grant permission to switch. The ordinary 3.x upgrade path is reserved for identified installations. Conflicting ownership, unknown paths and offline writers need reconciliation before a handover.
+
+Optional `compatibility` settings belong exclusively in `machine.jsonc`. `v2Only` keeps retired V1 UI files local and guards against losing multiple `cli.json` settings at once. `structuralMerge` attempts three-way merges of supported JSON/JSONC conflicts, retaining unresolved same-key conflicts. `recovery` also records normal replacements; only its unchanged, inventoried sets expire after seven days. `registeredInstalls` grants qualifying new/updated skills a separate 100 MiB budget, retaining the per-file cap. `preserveMetadata` leaves an existing repository's metadata and historical machine-only entries in place. `legacyMirrors` maps existing paths such as `"_tool/pref.json"` to a locally configured `extraPaths` entry. `fleet` is for a separately supplied programmatic adapter: it blocks writes without validated identity, a verified writer fence, an agreed head and evidence for every retained integration. The standard CLI never loads site code from policy.
 
 ## OpenCode overrides
 

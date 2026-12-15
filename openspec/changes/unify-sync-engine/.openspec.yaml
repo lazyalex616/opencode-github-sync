@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-12-15
+goal: Preserve hands-off sync in one Node.js core with an optional Go scheduler
+  and per-machine MCP and skill distribution

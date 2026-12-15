@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { pendingConfigChanges } from "./configsync.js";
+import { type FleetAdapter, requireOwner } from "./fleet.js";
 import { git, parsePorcelainPaths } from "./git.js";
 import { LargeChangeError } from "./guard.js";
 import { hostAlias } from "./host.js";
@@ -9,8 +10,10 @@ import { leaseEnabled, maybeRefreshOpenai } from "./lease.js";
 import { acquireSyncLock, releaseSyncLock } from "./lock.js";
 import { ensureMigrated } from "./migrate.js";
 import { type Roots, repoDir, toolRoot } from "./paths.js";
+import { pruneManagedRecovery } from "./recovery.js";
 import { excludePathspecs, readStageOutMarkTime } from "./repo.js";
 import { CollectingReporter } from "./reporter.js";
+import type { Restrictions } from "./scopes.js";
 import {
   type Settings,
   loadSettings,
@@ -20,6 +23,7 @@ import {
   writeRuntime,
 } from "./settings.js";
 import { PushRaceError, type SyncOptions, type SyncResult, pull, push } from "./sync.js";
+import { measureCycle, timed, timedAsync } from "./timings.js";
 import { describeReconcile, reconcileUpstream } from "./upstream.js";
 
 /**
@@ -56,6 +60,9 @@ export const JITTER_MAX_MS = 5000;
 /** Scheduler start times drift by the stagger; allow that much early. */
 export const INTERVAL_TOLERANCE_MS = 60 * 1000;
 export const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
+export const NATIVE_FLOOR_MS = 50_000;
+export type SchedulerOwner = "timer" | "native";
+class AdmissionDeferred extends Error {}
 
 export interface AutosyncState {
   lastRunAt?: number;
@@ -69,6 +76,10 @@ export interface AutosyncState {
   failureNotifiedAt?: number | null;
   largeChangeNotifiedAt?: number | null;
   lastUpdateCheckAt?: number;
+  lastMaintenanceAt?: number;
+  lastUpstreamAt?: number;
+  lastRecoveryAt?: number;
+  lastLeaseAt?: number;
 }
 
 // ── State and log files ─────────────────────────────────────────────────────
@@ -132,7 +143,7 @@ export function backoffRemainingMs(state: AutosyncState, now: number): number {
   const failures = failureCount(state);
   if (failures < MAX_CONSECUTIVE_FAILURES) return 0;
   const last = typeof state.lastFailureAt === "number" ? state.lastFailureAt : 0;
-  return Math.max(0, backoffDelayMs(failures) - (now - last));
+  return Math.max(0, backoffDelayMs(failures) - Math.max(0, now - last));
 }
 
 /** A stable 0–45 s offset per machine plus up to 5 s of noise. */
@@ -140,6 +151,12 @@ export function staggerMs(alias: string, random: () => number): number {
   const digest = createHash("sha256").update(alias).digest();
   const offset = (digest.readUInt32BE(0) % (STAGGER_MAX_S + 1)) * 1000;
   return offset + Math.floor(random() * JITTER_MAX_MS);
+}
+
+export function fleetStaggerMs(alias: string, random: () => number) {
+  let hash = 0;
+  for (const ch of alias) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return (hash % 21) * 1000 + Math.floor(random() * 3000);
 }
 
 /** Directory names skipped by the settle check: churn that says nothing. */
@@ -184,8 +201,9 @@ export function newestWrite(dirs: string[], skipDirs: Iterable<string> = []): nu
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err: any) {
+      if (err.code === "ENOENT") return;
+      throw err;
     }
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
@@ -198,8 +216,8 @@ export function newestWrite(dirs: string[], skipDirs: Iterable<string> = []): nu
       try {
         const mtime = fs.statSync(full).mtimeMs;
         if (mtime > newest) newest = mtime;
-      } catch {
-        // Vanished mid-walk.
+      } catch (err: any) {
+        if (err.code !== "ENOENT") throw err;
       }
     }
   };
@@ -209,8 +227,9 @@ export function newestWrite(dirs: string[], skipDirs: Iterable<string> = []): nu
         newest = Math.max(newest, fs.statSync(dir).mtimeMs);
         continue;
       }
-    } catch {
-      continue;
+    } catch (err: any) {
+      if (err.code === "ENOENT") continue;
+      throw err;
     }
     walk(dir, 0);
   }
@@ -227,6 +246,7 @@ export interface RepoSnapshot {
 }
 
 export interface AutosyncDeps {
+  fleet?: FleetAdapter;
   roots: Roots;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
@@ -251,7 +271,7 @@ export interface AutosyncDeps {
   /** Shared-login renewal before a push; returns a one-line summary for the log. */
   refreshLease?: (settings: Settings) => Promise<string>;
   /** Downloaded-skill reconcile before a push; returns a one-line summary, "" for nothing. */
-  reconcileUpstream?: (settings: Settings) => string;
+  reconcileUpstream?: (settings: Settings, scope: Restrictions) => string;
   messages: AutosyncMessages;
 }
 
@@ -281,6 +301,8 @@ export type RunAction = "push" | "receive" | "skip";
 export interface RunOutcome {
   action: RunAction;
   ok: boolean;
+  retryMs?: number;
+  changed?: boolean;
   reason: string;
   message?: string;
 }
@@ -299,84 +321,204 @@ export function pushBlockedReason(
   if (backoff > 0) {
     return `backing off after ${failureCount(state)} failures, retry in ${Math.ceil(backoff / 60000)} min`;
   }
-  const intervalMs = Math.max(2, settings.autosync.intervalMinutes) * 60000;
+  const native = settings.autosync.scheduler === "native";
+  const intervalMs = native
+    ? NATIVE_FLOOR_MS
+    : Math.max(2, settings.autosync.intervalMinutes) * 60000;
   const since = now - (state.lastAttemptAt ?? 0);
-  if (since < intervalMs - INTERVAL_TOLERANCE_MS) {
+  if (since >= 0 && since < intervalMs - (native ? 0 : INTERVAL_TOLERANCE_MS)) {
     return `throttled, ${Math.ceil((intervalMs - since) / 60000)} min to go`;
   }
   return null;
 }
 
 /** Run one scheduled pass. Never throws. */
-export async function runAutosync(deps: AutosyncDeps, trigger = "scheduled"): Promise<RunOutcome> {
+export async function runAutosync(
+  deps: AutosyncDeps,
+  trigger = "scheduled",
+  owner: SchedulerOwner = "timer",
+): Promise<RunOutcome> {
+  return measureCycle(
+    (line) => deps.log(line),
+    async () => {
+      try {
+        return await runCycle(deps, trigger, owner);
+      } catch {
+        return { action: "skip" as const, ok: false, reason: "cannot verify local sync admission" };
+      }
+    },
+  );
+}
+
+/** Relative deadlines, independent of last sync success. Undefined = no due hook. */
+export function maintenanceDelay(
+  settings: Settings,
+  state: AutosyncState,
+  now: number,
+): number | undefined {
+  const deadlines: number[] = [];
+  if (settings.compatibility?.recovery)
+    deadlines.push((state.lastRecoveryAt ?? 0) + UPDATE_CHECK_MS);
+  if (settings.compatibility?.fleet) deadlines.push((state.lastMaintenanceAt ?? 0) + 5 * 60_000);
+  if (settings.autosync.autoUpdate)
+    deadlines.push((state.lastUpdateCheckAt ?? 0) + UPDATE_CHECK_MS);
+  if (leaseEnabled(settings)) deadlines.push((state.lastLeaseAt ?? 0) + 15 * 60_000);
+  if (settings.includeSkills && settings.upstreamSkills.enabled)
+    deadlines.push((state.lastUpstreamAt ?? 0) + 60 * 60_000);
+  return deadlines.length
+    ? Math.max(0, Math.min(UPDATE_CHECK_MS, Math.min(...deadlines) - now))
+    : undefined;
+}
+
+async function runCycle(
+  deps: AutosyncDeps,
+  trigger: string,
+  owner: SchedulerOwner,
+): Promise<RunOutcome> {
   const now = deps.now();
   let settings: Settings;
   try {
     settings = deps.loadSettings();
+    requireOwner(settings, deps.fleet, true);
   } catch (error) {
     const reason = `cannot read settings: ${(error as Error).message}`;
     deps.log(`${trigger}: skipped (${reason})`);
     return { action: "skip", ok: false, reason };
   }
-  let state = writeState(deps.roots, { lastRunAt: now });
-
-  const blocked = pushBlockedReason(settings, state, now);
+  const native = owner === "native";
+  if ((settings.autosync.scheduler ?? "timer") !== owner)
+    return { action: "skip", ok: true, reason: "different scheduler owns this machine" };
+  const original = JSON.stringify(settings);
+  const state = readState(deps.roots);
+  const remote = native && trigger === "remote";
+  const blocked = pushBlockedReason(
+    settings,
+    remote ? { ...state, lastAttemptAt: state.lastReceiveAt } : state,
+    now,
+  );
   if (blocked) {
     deps.log(`${trigger}: skipped (${blocked})`);
     return { action: "skip", ok: true, reason: blocked };
   }
 
   const settleMs = Math.max(0, settings.autosync.settleSeconds) * 1000;
-  const newest = deps.newestWrite(settings);
+  let newest: number;
+  try {
+    newest = timed("scan", () => deps.newestWrite(settings));
+  } catch {
+    return { action: "skip", ok: false, reason: "unable to scan local trees" };
+  }
   const busyFor = newest > 0 ? Math.max(0, now - newest) : null;
   const busy = busyFor !== null && busyFor < settleMs;
 
   const alias = hostAlias(settings.machineAlias);
-  const delay = process.env.OPENCODE_SYNC_NO_STAGGER === "1" ? 0 : staggerMs(alias, deps.random);
+  const stagger = settings.compatibility?.fleet ? fleetStaggerMs : staggerMs;
+  const delay = process.env.OPENCODE_SYNC_NO_STAGGER === "1" ? 0 : stagger(alias, deps.random);
 
-  if (busy) {
+  if (busy && native)
+    return {
+      action: "skip",
+      ok: true,
+      reason: "files still changing",
+      retryMs: Math.ceil(settleMs - (busyFor ?? 0)),
+    };
+  const blockedReceive = busy || remote ? receiveBlockedReason(deps, settings) : null;
+  if (busy || (remote && !blockedReceive)) {
     const why = `files still changing (${Math.round((busyFor ?? 0) / 1000)}s ago)`;
-    const receiveBlocked = receiveBlockedReason(deps, settings);
+    const receiveBlocked = blockedReceive;
     if (receiveBlocked) {
       deps.log(`${trigger}: skipped (${why}; receive: ${receiveBlocked})`);
       return { action: "skip", ok: true, reason: `${why}; ${receiveBlocked}` };
     }
-    if (delay > 0) await deps.sleep(delay);
-    return receive(deps, settings, trigger, why);
+    if (!native && delay > 0) await timedAsync("wait", () => deps.sleep(delay));
+    return receive(deps, settings, trigger, busy ? why : "remote ref changed", original);
   }
 
-  if (delay > 0) await deps.sleep(delay);
+  if (!native && delay > 0) await timedAsync("wait", () => deps.sleep(delay));
   const lock = deps.tryLock();
   if (!lock) {
     deps.log(`${trigger}: skipped (another sync is in progress)`);
     return { action: "skip", ok: true, reason: "another sync is in progress" };
   }
 
-  state = writeState(deps.roots, { lastAttemptAt: deps.now() });
   try {
-    if (deps.refreshLease && leaseEnabled(settings)) {
+    const recheck = (ownAttempt = false) => {
+      const latest = deps.loadSettings();
+      requireOwner(latest, deps.fleet, true);
+      const current = readState(deps.roots);
+      if (ownAttempt) current.lastAttemptAt = state.lastAttemptAt;
+      const reason = pushBlockedReason(latest, current, deps.now());
+      if (reason) throw new AdmissionDeferred(reason);
+      if (JSON.stringify(latest) !== original)
+        throw new AdmissionDeferred("settings changed during wait");
+      const stamp = timed("scan", () => deps.newestWrite(latest));
+      if (stamp > 0 && deps.now() - stamp < settleMs)
+        throw new AdmissionDeferred("files changed during wait");
+    };
+    recheck();
+    writeState(deps.roots, { lastRunAt: deps.now(), lastAttemptAt: deps.now() });
+    const due = (last: number | undefined, interval: number) =>
+      !last || last > deps.now() || deps.now() - last >= interval;
+    if (due(state.lastRecoveryAt, UPDATE_CHECK_MS) && settings.compatibility?.recovery) {
+      timed("maintenance", () => pruneManagedRecovery(deps.roots, deps.now()));
+      writeState(deps.roots, { lastRecoveryAt: deps.now() });
+    }
+    if (due(state.lastMaintenanceAt, 5 * 60_000) && settings.compatibility?.fleet) {
+      timed("maintenance", () =>
+        requireOwner(settings, deps.fleet, true)?.maintenance(deps.now(), true),
+      );
+      writeState(deps.roots, { lastMaintenanceAt: deps.now() });
+    }
+    if (
+      (!native || due(state.lastLeaseAt, 15 * 60_000)) &&
+      deps.refreshLease &&
+      leaseEnabled(settings)
+    ) {
       // Before the push, so a renewed login reaches the other machines now.
-      const lease = await deps.refreshLease(settings);
+      const renew = deps.refreshLease;
+      const lease = await timedAsync("maintenance", () => renew(settings));
+      if (native) writeState(deps.roots, { lastLeaseAt: deps.now() });
       if (lease !== "not due" && lease !== "no OpenAI login here") {
         deps.log(`${trigger}: openai lease ${lease}`);
       }
     }
-    if (deps.reconcileUpstream && settings.upstreamSkills?.enabled) {
-      // Inside the lock and before the push, so an install or removal noticed
-      // here is published by this very run.
-      const upstream = deps.reconcileUpstream(settings);
-      if (upstream) deps.log(`${trigger}: upstream skills ${upstream}`);
-    }
+    const reconcile = deps.reconcileUpstream;
     const result = await deps.push({
+      fleet: deps.fleet,
       settings,
       roots: deps.roots,
       reporter: new CollectingReporter(),
+      beforeSkills:
+        reconcile &&
+        settings.includeSkills &&
+        settings.upstreamSkills.enabled &&
+        (!native || due(state.lastUpstreamAt, 60 * 60_000))
+          ? (scope) => {
+              const upstream = timed("maintenance", () => reconcile(settings, scope));
+              if (upstream) deps.log(`${trigger}: upstream skills ${upstream}`);
+              if (native) writeState(deps.roots, { lastUpstreamAt: deps.now() });
+            }
+          : undefined,
+      beforePublish: native
+        ? async () => {
+            if (delay > 0) await timedAsync("wait", () => deps.sleep(delay));
+            recheck(true);
+          }
+        : undefined,
     });
     recordSuccess(deps, `push: ${result.message}`);
     deps.log(`${trigger}: push ${result.message}`);
-    maybeSelfUpdate(deps, settings);
-    return { action: "push", ok: true, reason: "", message: result.message };
+    timed("maintenance", () => maybeSelfUpdate(deps, settings));
+    return {
+      action: "push",
+      ok: true,
+      changed: result.changed,
+      reason: "",
+      message: result.message,
+    };
   } catch (error) {
+    if (error instanceof AdmissionDeferred)
+      return { action: "skip", ok: true, reason: error.message };
     recordFailure(deps, settings, error as Error);
     deps.log(`${trigger}: push FAILED (${oneLine((error as Error).message)})`);
     return { action: "push", ok: false, reason: oneLine((error as Error).message) };
@@ -403,6 +545,7 @@ async function receive(
   settings: Settings,
   trigger: string,
   why: string,
+  original: string,
 ): Promise<RunOutcome> {
   const lock = deps.tryLock();
   if (!lock) {
@@ -410,22 +553,61 @@ async function receive(
     return { action: "skip", ok: true, reason: "another sync is in progress" };
   }
   try {
-    const fetched = deps.fetchBehind();
-    if (!fetched.ok) throw new Error(`fetch failed: ${fetched.error ?? "unknown"}`);
-    if (fetched.behind === 0) {
-      deps.log(`${trigger}: skipped (${why}; nothing waiting to receive)`);
-      return { action: "skip", ok: true, reason: `${why}; nothing to receive` };
+    const admissible = () => {
+      const latest = deps.loadSettings();
+      requireOwner(latest, deps.fleet, true);
+      const current = readState(deps.roots);
+      if (latest.autosync.scheduler === "native") {
+        current.lastAttemptAt = current.lastReceiveAt;
+        const stamp = timed("scan", () => deps.newestWrite(latest));
+        if (stamp > 0 && deps.now() - stamp < latest.autosync.settleSeconds * 1000)
+          return "files changed before receive";
+      }
+      return (
+        pushBlockedReason(latest, current, deps.now()) ??
+        (JSON.stringify(latest) !== original
+          ? "settings changed during wait"
+          : receiveBlockedReason(deps, latest))
+      );
+    };
+    const changed = admissible();
+    if (changed) return { action: "skip", ok: true, reason: changed };
+    const native = settings.autosync.scheduler === "native";
+    if (!native) {
+      const fetched = deps.fetchBehind();
+      if (!fetched.ok) throw new Error(`fetch failed: ${fetched.error ?? "unknown"}`);
+      if (fetched.behind === 0) {
+        deps.log(`${trigger}: skipped (${why}; nothing waiting to receive)`);
+        return { action: "skip", ok: true, reason: `${why}; nothing to receive` };
+      }
+      const afterFetch = admissible();
+      if (afterFetch) return { action: "skip", ok: true, reason: afterFetch };
     }
-    writeState(deps.roots, { lastReceiveAt: deps.now() });
     const result = await deps.pull({
+      fleet: deps.fleet,
+      afterFetch: native
+        ? () => {
+            const block = admissible();
+            if (block) throw new AdmissionDeferred(block);
+          }
+        : undefined,
       settings,
       roots: deps.roots,
       reporter: new CollectingReporter(),
     });
+    writeState(deps.roots, { lastRunAt: deps.now(), lastReceiveAt: deps.now() });
     recordSuccess(deps, `receive: ${result.message}`);
     deps.log(`${trigger}: receive ${result.message} (push held back: ${why})`);
-    return { action: "receive", ok: true, reason: why, message: result.message };
+    return {
+      action: "receive",
+      ok: true,
+      changed: result.changed,
+      reason: why,
+      message: result.message,
+    };
   } catch (error) {
+    if (error instanceof AdmissionDeferred)
+      return { action: "skip", ok: true, reason: error.message };
     recordFailure(deps, settings, error as Error);
     deps.log(`${trigger}: receive FAILED (${oneLine((error as Error).message)})`);
     return { action: "receive", ok: false, reason: oneLine((error as Error).message) };
@@ -547,10 +729,12 @@ export function defaultDeps(
   roots: Roots,
   overrides: Partial<AutosyncDeps> & { home: string },
 ): AutosyncDeps {
-  const settingsLoader = () => {
-    ensureMigrated(roots);
-    return loadSettings(roots.config);
-  };
+  const settingsLoader =
+    overrides.loadSettings ??
+    (() => {
+      ensureMigrated(roots);
+      return loadSettings(roots.config);
+    });
   const repo = repoDir(roots);
   return {
     roots,
@@ -566,6 +750,8 @@ export function defaultDeps(
       const fetched = git(["fetch", "origin", branch], { cwd: repo, timeoutMs: 120_000 });
       if (!fetched.ok) return { ok: false, behind: 0, error: oneLine(fetched.stderr) };
       const count = git(["rev-list", "--count", `HEAD..origin/${branch}`], { cwd: repo });
+      if (!count.ok || !/^\d+$/.test(count.stdout))
+        return { ok: false, behind: 0, error: "Cannot count incoming changes" };
       return { ok: true, behind: Number(count.stdout) || 0 };
     },
     repoSnapshot: () => snapshotRepo(roots, settingsLoader()),
@@ -581,13 +767,14 @@ export function defaultDeps(
     notify: () => false,
     log: (line) => appendLog(roots, line),
     refreshLease: (settings) => maybeRefreshOpenai({ roots, settings }),
-    reconcileUpstream: (settings) =>
+    reconcileUpstream: (settings, scope) =>
       describeReconcile(
         reconcileUpstream({
           roots,
           repoRoot: repo,
           settings,
           alias: hostAlias(settings.machineAlias),
+          scope,
         }),
       ),
     messages: ENGLISH_MESSAGES,
@@ -606,6 +793,8 @@ export function snapshotRepo(roots: Roots, settings: Settings): RepoSnapshot {
   const status = git(["status", "--porcelain", "--", ".", ...excludePathspecs()], { cwd: root });
   if (!status.ok) return { ok: false, dirty: false, ahead: 0, error: oneLine(status.stderr) };
   const ahead = git(["rev-list", "--count", `origin/${branch}..HEAD`], { cwd: root });
+  if (!ahead.ok || !/^\d+$/.test(ahead.stdout))
+    return { ok: false, dirty: false, ahead: 0, error: "Cannot count pending commits" };
   const dirty =
     parsePorcelainPaths(status.stdout).length > 0 ||
     pendingConfigChanges({ roots, repoRoot: root, settings }).length > 0;

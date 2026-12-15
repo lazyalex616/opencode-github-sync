@@ -46,6 +46,22 @@ jobs:
 
       - run: npm run build
 
+      - uses: actions/setup-go@v5
+        if: matrix.node == 22
+        with:
+          go-version: stable
+          cache-dependency-path: companion/go.sum
+
+      - name: Check optional scheduler and Node worker
+        if: matrix.node == 22
+        shell: bash
+        run: |
+          export SYNC_TEST_CLI="$(node -p "require('node:path').resolve('dist/cli/index.js')")"
+          go -C companion mod verify
+          go -C companion vet ./...
+          go -C companion test -count=1 -timeout 120s -v ./...
+          npm run build:native
+
   installer:
     # The only place a real scheduled job is ever registered: disposable
     # runners. Installs the packed checkout through the real installer, links
@@ -279,5 +295,16 @@ jobs:
           test -f dist/cli/index.js
           test -f dist/core/index.js
           # Installers and README images are served from GitHub, not npm.
-          files=$(npm pack --dry-run --json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].files.map(f=>f.path).join("\n")))')
-          ! echo "$files" | grep -E '^(install\.(sh|ps1)|docs/)'
+          npm pack --dry-run --ignore-scripts --json | node -e '
+            const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const pkg = Array.isArray(result) ? result[0] : result["opencode-github-sync"];
+            const files = new Set(pkg.files.map(f => f.path));
+            for (const name of ["cli/index", "plugin/index", "core/index", "core/preview", "core/worker"]) {
+              if (!files.has(`dist/${name}.js`)) throw new Error(`Missing ${name}`);
+            }
+            for (const file of files) {
+              if (!/^(dist\/.+\.(js|ts|map)|README(\.zh-CN)?\.md|LICENSE|package\.json)$/.test(file)) {
+                throw new Error(`Unexpected package entry: ${file}`);
+              }
+            }
+          '

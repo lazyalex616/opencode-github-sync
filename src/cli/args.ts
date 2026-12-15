@@ -8,6 +8,7 @@ export const VALUE_FLAGS = new Set([
   "limit",
   "prefer",
   "trigger",
+  "machine",
 ]);
 
 export interface Args {
