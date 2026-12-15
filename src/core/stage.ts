@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gitBlobId } from "./compare.js";
 import {
   copyDirRecursive,
   copyPath,
   ensureDir,
   mirrorFile,
+  rejectLink,
   removeNestedGitDirs,
   removeRecursive,
   replaceDirAtomically,
@@ -13,11 +15,14 @@ import {
   syncDirIncremental,
   writeIfDiffers,
 } from "./fsx.js";
+import { git } from "./git.js";
 import { parseJsonc } from "./jsonc.js";
 import { findConfigFile } from "./overrides.js";
 import { AGENTS_DIR, DATA_DIR, type Roots, STATE_DIR, getRoots } from "./paths.js";
 import { saveToRecovery } from "./recovery.js";
+import { readStageOutMark } from "./repo.js";
 import type { Reporter } from "./reporter.js";
+import { restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
 import { isLocalOwned, mergeLockSkills, upstreamNames } from "./upstream.js";
 
@@ -141,18 +146,36 @@ export function stageIn(ctx: StageContext): void {
   if (settings.includeSkills) {
     // Downloaded skills are installed by each machine from upstream once
     // `upstreamSkills` is on; the repository neither carries nor deletes them.
-    const upstream = upstreamNames(roots, repoRoot, settings);
+    const { upstream, hidden, excluded } = skillFilters(ctx);
+    if (excluded.size && !fs.existsSync(roots.agents) && fs.existsSync(repoAgents)) {
+      throw new Error("Cannot mirror a missing skills folder over scoped skills");
+    }
+    rejectLink(repoAgents, "target");
+    const removed = new Set(
+      fs.existsSync(repoAgents)
+        ? fs
+            .readdirSync(repoAgents, { withFileTypes: true })
+            .filter(
+              (entry) =>
+                entry.isDirectory() &&
+                !excluded.has(entry.name) &&
+                !fs.existsSync(path.join(roots.agents, entry.name)),
+            )
+            .map((entry) => entry.name)
+        : [],
+    );
     syncDirIncremental(roots.agents, repoAgents, {
-      excludeFiles: new Set([".git"]),
+      excludeFiles: new Set([".git", SKILL_LOCK]),
       excludeDirs: new Set([".git"]),
-      exclude: topLevel(upstream),
+      exclude: topLevel(excluded),
     });
     for (const name of upstream) removeRecursive(path.join(repoAgents, name));
     // Nested repositories would be committed as unusable gitlinks. Only the
     // staging copy is cleaned; the real skills directory is never touched.
     removeRecursive(path.join(repoAgents, ".git"));
     removeNestedGitDirs(repoAgents);
-    stageSkillLockIn(ctx, repoAgents, upstream);
+    const lock = path.join(repoAgents, SKILL_LOCK);
+    protectLock(lock, hidden, () => stageSkillLockIn(ctx, repoAgents, upstream, removed));
   }
 
   stageExtraPathsIn(ctx);
@@ -160,7 +183,33 @@ export function stageIn(ctx: StageContext): void {
 
 /** An `exclude` callback matching top-level directories by name. */
 function topLevel(names: Set<string>) {
-  return (rel: string, isDir: boolean): boolean => isDir && !rel.includes("/") && names.has(rel);
+  return (rel: string): boolean => !rel.includes("/") && names.has(rel);
+}
+
+function skillFilters(ctx: StageContext) {
+  const hidden = restrictions(ctx.repoRoot, ctx.settings).skills;
+  const upstream = upstreamNames(ctx.roots, ctx.repoRoot, ctx.settings);
+  for (const name of hidden) upstream.delete(name);
+  return { hidden, upstream, excluded: new Set([...hidden, ...upstream]) };
+}
+
+// Lock records have the same directionality as the directories they describe.
+function protectLock(file: string, hidden: Set<string>, merge: () => void): void {
+  rejectLink(file, "target");
+  if (!hidden.size) {
+    merge();
+    return;
+  }
+  const before = fs.existsSync(file) ? parseJsonc(fs.readFileSync(file, "utf8")) : {};
+  merge();
+  const after = readJson(file) ?? {};
+  for (const name of hidden) {
+    if (before.skills && Object.hasOwn(before.skills, name)) {
+      after.skills ??= {};
+      after.skills[name] = before.skills[name];
+    } else if (after.skills) delete after.skills[name];
+  }
+  if (after.skills) writeIfDiffers(file, `${JSON.stringify(after, null, 2)}\n`);
 }
 
 /**
@@ -171,7 +220,12 @@ function topLevel(names: Set<string>) {
  * side carries it. With upstream skills on, their records stay out of the
  * repository: each machine's own lock describes what it installed.
  */
-function stageSkillLockIn(ctx: StageContext, repoAgents: string, upstream: Set<string>): void {
+function stageSkillLockIn(
+  ctx: StageContext,
+  repoAgents: string,
+  upstream: Set<string>,
+  removed: Set<string>,
+): void {
   const localLock = path.join(path.dirname(ctx.roots.agents), SKILL_LOCK);
   const repoLock = path.join(repoAgents, SKILL_LOCK);
 
@@ -182,11 +236,12 @@ function stageSkillLockIn(ctx: StageContext, repoAgents: string, upstream: Set<s
     if (merged) writeIfDiffers(repoLock, `${JSON.stringify(merged, null, 2)}\n`);
     else mirrorFile(localLock, repoLock);
   }
-  if (upstream.size === 0 || !fs.existsSync(repoLock)) return;
+  if ((!upstream.size && !removed.size) || !fs.existsSync(repoLock)) return;
   const lock = readJson(repoLock);
   if (!lock?.skills) return;
   for (const name of Object.keys(lock.skills)) {
-    if (upstream.has(name) && !isLocalOwned(lock.skills[name])) delete lock.skills[name];
+    if (removed.has(name) || (upstream.has(name) && !isLocalOwned(lock.skills[name])))
+      delete lock.skills[name];
   }
   writeIfDiffers(repoLock, `${JSON.stringify(lock, null, 2)}\n`);
 }
@@ -247,11 +302,14 @@ export function cliJsonForRepo(text: string): string | undefined {
 }
 
 function extraPathEntries(ctx: StageContext): { entry: string; source: string; repo: string }[] {
-  return ctx.settings.extraPaths.map((entry) => {
-    const source = path.isAbsolute(entry) ? entry : path.join(homeDir(), entry);
-    const repo = path.join(ctx.repoRoot, "_extra", sanitizeRelative(entry));
-    return { entry, source, repo };
-  });
+  const hidden = restrictions(ctx.repoRoot, ctx.settings).extraPaths;
+  return ctx.settings.extraPaths
+    .filter((entry) => !hidden.has(entry))
+    .map((entry) => {
+      const source = path.isAbsolute(entry) ? entry : path.join(homeDir(), entry);
+      const repo = path.join(ctx.repoRoot, "_extra", sanitizeRelative(entry));
+      return { entry, source, repo };
+    });
 }
 
 function homeDir(): string {
@@ -312,25 +370,91 @@ export function stageOut(ctx: StageContext): void {
     syncDirIncremental(repoState, roots.state, stateCopyOptions(ctx));
   }
 
-  if (settings.includeSkills && fs.existsSync(repoAgents)) {
-    const upstream = upstreamNames(roots, repoRoot, settings);
-    if (force && upstream.size === 0) {
-      replaceDirAtomically(repoAgents, roots.agents, {
-        excludeFiles: new Set([SKILL_LOCK]),
-      });
-    } else {
-      // Upstream skills are neither overwritten nor deleted here: the
-      // repository no longer carries them, each machine installs its own.
-      syncDirIncremental(repoAgents, roots.agents, {
-        excludeFiles: new Set([SKILL_LOCK]),
-        exclude: topLevel(upstream),
-        deleteExtraneous: force,
-      });
+  if (settings.includeSkills) {
+    const { hidden, excluded } = skillFilters(ctx);
+    reconcileRemovedSkills(ctx, repoAgents, excluded, hidden);
+    if (fs.existsSync(repoAgents)) {
+      if (force && excluded.size === 0) {
+        replaceDirAtomically(repoAgents, roots.agents, {
+          excludeFiles: new Set([SKILL_LOCK]),
+        });
+      } else {
+        // Upstream skills are neither overwritten nor deleted here: the
+        // repository no longer carries them, each machine installs its own.
+        syncDirIncremental(repoAgents, roots.agents, {
+          excludeFiles: new Set([SKILL_LOCK]),
+          exclude: topLevel(excluded),
+          deleteExtraneous: force,
+        });
+      }
+      protectLock(path.join(path.dirname(roots.agents), SKILL_LOCK), hidden, () =>
+        stageSkillLockOut(ctx, repoAgents, excluded),
+      );
     }
-    stageSkillLockOut(ctx, repoAgents, upstream);
   }
 
   stageExtraPathsOut(ctx);
+}
+
+// The last completed write-out is proof of ownership. A repository without
+// _agents/ may have deleted its last skill. Never infer deletions from absence
+// alone, and never follow a local link or remove a modified file.
+function reconcileRemovedSkills(
+  ctx: StageContext,
+  repo: string,
+  excluded: Set<string>,
+  hidden: Set<string>,
+) {
+  const mark = readStageOutMark(ctx.repoRoot);
+  if (!mark || !/^[0-9a-f]{40,64}$/.test(mark) || !fs.existsSync(ctx.roots.agents)) return;
+  const tree = git(["ls-tree", "-r", "-z", mark, "--", AGENTS_DIR], { cwd: ctx.repoRoot });
+  if (!tree.ok) throw new Error("Cannot read previous skills tree");
+  const owned = new Map<string, string>();
+  for (const entry of tree.stdout.split("\0")) {
+    const match = /^100[0-7]{3} blob ([0-9a-f]+)\t_agents\/(.+)$/s.exec(entry);
+    if (match) owned.set(match[2] as string, match[1] as string);
+  }
+  rejectLink(ctx.roots.agents, "target");
+  const removed = new Set<string>();
+  const plan = [];
+  for (const rel of listFiles(ctx.roots.agents)) {
+    const key = rel.split(path.sep).join("/");
+    const name = key.split("/")[0] as string;
+    if (!key.includes("/") || !owned.has(key)) continue;
+    if (!hidden.has(name) && (excluded.has(name) || fs.existsSync(path.join(repo, rel)))) continue;
+    const source = path.join(ctx.roots.agents, rel);
+    if (gitBlobId(fs.readFileSync(source)) !== owned.get(key)) {
+      ctx.reporter.detail(`Kept local edit: ${key}`);
+      continue;
+    }
+    plan.push({ source, rel: path.join("skills", rel), name, hash: owned.get(key) });
+  }
+  if (!plan.length) return;
+  const saved = saveToRecovery(ctx.roots, "removed-skills", plan);
+  if (!saved) return;
+  for (const item of plan) {
+    if (
+      gitBlobId(fs.readFileSync(path.join(saved, item.rel))) !== item.hash ||
+      !sameBytes(item.source, path.join(saved, item.rel))
+    )
+      continue;
+    fs.unlinkSync(item.source);
+    let dir = path.dirname(path.resolve(item.source));
+    while (dir !== path.resolve(ctx.roots.agents) && dir !== path.dirname(dir)) {
+      if (fs.readdirSync(dir).length) break;
+      fs.rmdirSync(dir);
+      dir = path.dirname(dir);
+    }
+    if (!fs.existsSync(path.join(ctx.roots.agents, item.name))) removed.add(item.name);
+  }
+  const file = path.join(path.dirname(ctx.roots.agents), SKILL_LOCK);
+  rejectLink(file, "target");
+  const lock = readJson(file);
+  if (lock?.skills && removed.size) {
+    for (const name of removed) delete lock.skills[name];
+    writeIfDiffers(file, `${JSON.stringify(lock, null, 2)}\n`);
+  }
+  ctx.reporter.detail(`Recovered removed skill files in ${saved}`);
 }
 
 /**

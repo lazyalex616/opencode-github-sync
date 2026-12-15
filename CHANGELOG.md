@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Scope skills, selected OpenCode keys, manifest patterns and extra paths to machine aliases or groups.
+- Reconcile skill deletions against the last completed sync, even when the last skill disappears. Retire unchanged copies into recovery and preserve local edits.
+
 ### CI
 - Run the test and installer matrices on Ubuntu and Windows only. macOS support in the CLI and plugin is unchanged.
 

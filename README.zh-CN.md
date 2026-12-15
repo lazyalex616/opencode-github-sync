@@ -56,6 +56,23 @@ opencode-sync
 
 运行 [`opencode-sync manifest`](./docs/configuration.zh-CN.md#同步清单) 查看文件规则，或在「同步哪些内容」里勾选类别。
 
+要把某个技能和 MCP 条目限定在几台电脑上，先在各自的 `machine.jsonc` 里设置不同的 `machineAlias`，然后在同步仓库的 `opencode-sync.policy.jsonc` 中写入规则，例如：
+
+```jsonc
+{
+  "groups": { "desks": ["studio", "office"] },
+  "scopes": {
+    "design": {
+      "machines": ["@desks"],
+      "skills": ["design-tool"],
+      "keys": { "opencode.jsonc": [["mcp", "servers", "design.tool"]] }
+    }
+  }
+}
+```
+
+可直接填别名或引用 `@组名`。还可用 `paths` 缩小清单范围（不带正负号的匹配模式），用 `extraPaths` 限定额外路径（精确匹配）。同一项出现在多条规则时，取机器名单的并集。范围外的电脑不读写这些普通文件，推送时保留仓库中的受限键。正常拉取时，曾经同步且未改动的技能文件在被移除时进入本机恢复目录；本机改过的文件会保留，仍在范围内时可能再次上传。规则控制的是哪些内容生效，**不能限制谁能读 Git 历史**。使用前请先让所有客户端升级到支持此功能的版本。
+
 | 同步内容 | 默认 |
 | --- | :---: |
 | <img src="./docs/images/icons/config.png" width="22" alt="" align="absmiddle"> 配置、主题、指令文件和智能体 | 开启 |

@@ -56,6 +56,23 @@ opencode-sync
 
 Choose categories in **What to sync**. Run [`opencode-sync manifest`](./docs/configuration.md#manifest) to inspect file rules.
 
+To limit a skill and its MCP entry to particular machines, set distinct `machineAlias` values in each machine's `machine.jsonc`. In the sync repository's `opencode-sync.policy.jsonc`, for example:
+
+```jsonc
+{
+  "groups": { "desks": ["studio", "office"] },
+  "scopes": {
+    "design": {
+      "machines": ["@desks"],
+      "skills": ["design-tool"],
+      "keys": { "opencode.jsonc": [["mcp", "servers", "design.tool"]] }
+    }
+  }
+}
+```
+
+Use exact aliases or `@group` references. A scope can also narrow manifest `paths` (patterns without signs) and `extraPaths` (exact entries). Repeating an identical selector grants it to the union of the listed machines. Other machines leave those files alone and preserve the shared keys on push. A normal pull moves previously synced, unchanged skill files to local recovery on removal. Locally edited skill files stay local and may be shared again if still in scope. This controls what is applied, **not** who can read Git history. Upgrade all clients before relying on scopes.
+
 | Data | Default |
 | --- | :---: |
 | <img src="./docs/images/icons/config.png" width="22" alt="" align="absmiddle"> Settings, themes, instructions and agents | On |

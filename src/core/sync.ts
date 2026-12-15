@@ -382,7 +382,7 @@ async function runPush(ctx: Context, mirror = false): Promise<SyncResult> {
  *
  * When the push integrated other machines' commits, the merged tree is written
  * out. Local work is already committed at this point (stage in → commit →
- * rebase), so this only adds what arrived; skills are never deleted here.
+ * rebase). Unchanged skill files deleted upstream move to local recovery.
  * Overrides are re-applied by `push()` itself once this returns.
  */
 async function finishPush(ctx: Context, integrated: boolean): Promise<void> {

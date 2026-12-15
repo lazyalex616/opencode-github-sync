@@ -13,7 +13,8 @@ import {
 import type { Roots } from "./paths.js";
 import { saveToRecovery } from "./recovery.js";
 import { type Reporter, silentReporter } from "./reporter.js";
-import type { Settings } from "./settings.js";
+import { projectKeys, restrictions } from "./scopes.js";
+import { POLICY_FILE, type Settings } from "./settings.js";
 import { cliJsonForRepo } from "./stage.js";
 
 /**
@@ -72,6 +73,7 @@ export interface ConfigSyncResult {
 }
 
 interface Forms {
+  keys: Map<string, string[][]>;
   overrides: Record<string, any>;
   head: (rel: string) => string | undefined;
 }
@@ -117,6 +119,7 @@ function formsFor(ctx: ConfigSyncContext): Forms {
   const overrides = loadOverrides(ctx.roots.config);
   const cache = new Map<string, string | undefined>();
   return {
+    keys: restrictions(ctx.repoRoot, ctx.settings).keys,
     overrides,
     head: (rel) => {
       if (!cache.has(rel)) {
@@ -134,6 +137,14 @@ function hasOverrides(forms: Forms): boolean {
 
 /** The shared form of a live file. */
 function sharedForm(rel: string, local: Buffer, forms: Forms, current: Buffer | null): Buffer {
+  const keys = forms.keys.get(rel);
+  if (keys) {
+    const previous = current?.toString("utf8") ?? forms.head(rel);
+    const text =
+      repoTextFromEffective(local.toString("utf8"), forms.overrides, previous) ??
+      local.toString("utf8");
+    return Buffer.from(projectKeys(text, keys, previous));
+  }
   if (CONFIG_FILES.has(rel) && hasOverrides(forms)) {
     try {
       const previous = forms.head(rel) ?? current?.toString("utf8");
@@ -152,6 +163,11 @@ function sharedForm(rel: string, local: Buffer, forms: Forms, current: Buffer | 
 
 /** The live form of a shared file. */
 function liveForm(rel: string, shared: Buffer, forms: Forms): Buffer {
+  const keys = forms.keys.get(rel);
+  if (keys) {
+    const text = shared.toString("utf8");
+    return Buffer.from(projectKeys(effectiveTextFromRepo(text, forms.overrides) ?? text, keys));
+  }
   if (CONFIG_FILES.has(rel) && hasOverrides(forms)) {
     try {
       const text = effectiveTextFromRepo(shared.toString("utf8"), forms.overrides);
@@ -168,7 +184,7 @@ function inSync(rel: string, local: Buffer | null, shared: Buffer | null, forms:
   if (local === null || shared === null) return local === shared;
   const mine = sharedForm(rel, local, forms, shared);
   if (blob(mine) === blob(shared)) return true;
-  if ((CONFIG_FILES.has(rel) && hasOverrides(forms)) || rel === "cli.json") {
+  if (forms.keys.has(rel) || (CONFIG_FILES.has(rel) && hasOverrides(forms)) || rel === "cli.json") {
     return sameConfigData(mine.toString("utf8"), shared.toString("utf8"));
   }
   return false;
@@ -250,6 +266,11 @@ export function configStageIn(
   for (const rel of listIncluded(ctx.repoRoot, rules, skipDirs(ctx))) {
     if (localSet.has(rel)) continue;
     baseline.set(rel, null);
+    if (forms.keys.has(rel)) {
+      // A missing local file cannot delete another group's settings.
+      result.kept.push(rel);
+      continue;
+    }
     if (mode !== "mirror") {
       marked ??= treeFiles(ctx.repoRoot, mark) ?? new Set();
       if (!marked.has(rel)) {
@@ -297,7 +318,9 @@ export function configStageOut(ctx: ConfigSyncContext, options: StageOutOptions)
     if (!options.mark) return { written: [], deleted: [], kept: [] };
     const diff = git(["diff", "--name-only", "-z", options.mark, "HEAD"], { cwd: ctx.repoRoot });
     const changed = new Set(diff.ok ? diff.stdout.split("\0").filter(Boolean) : []);
-    candidates = new Set([...candidates].filter((rel) => changed.has(rel)));
+    if (!changed.has(POLICY_FILE)) {
+      candidates = new Set([...candidates].filter((rel) => changed.has(rel)));
+    }
   }
 
   const plan: { rel: string; content: Buffer | null; local: Buffer | null }[] = [];
@@ -305,7 +328,10 @@ export function configStageOut(ctx: ConfigSyncContext, options: StageOutOptions)
   for (const rel of [...candidates].sort()) {
     const local = read(path.join(ctx.roots.config, rel));
     const shared = read(path.join(ctx.repoRoot, rel));
-    if (inSync(rel, local, shared, forms)) continue;
+    const keys = forms.keys.get(rel);
+    const retract =
+      keys && local && projectKeys(local.toString("utf8"), keys) !== local.toString("utf8");
+    if (!retract && inSync(rel, local, shared, forms)) continue;
     if (shared === null && mode === "adopt") continue;
 
     let allowed = mode === "force" || mode === "adopt";

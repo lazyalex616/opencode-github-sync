@@ -5,6 +5,7 @@ import { childEnv } from "./env.js";
 import { writeIfDiffers } from "./fsx.js";
 import type { Roots } from "./paths.js";
 import { recoveryRoot } from "./recovery.js";
+import { restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
 
 /**
@@ -262,6 +263,7 @@ export function reconcileUpstream(options: {
     const failures = snapshot.failures ?? {};
     const records = readRecords(repoRoot);
     const taken = takenOver(roots, repoRoot);
+    for (const name of restrictions(repoRoot, settings).skills) taken.add(name);
     let lock = readJson<Lock>(localLockPath(roots)) ?? {};
     const present = (): Set<string> =>
       new Set(

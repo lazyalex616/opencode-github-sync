@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { CATEGORY_PATHS, type CategoryKey, disabledCategories } from "./categories.js";
 import { AGENTS_DIR, DATA_DIR, SESSIONS_DIR, STATE_DIR } from "./paths.js";
+import { restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
 
 /**
@@ -195,6 +196,7 @@ export function effectiveRules(repoRoot: string, settings: Settings): Rules {
     ...sharedManifestLines(repoRoot),
     ...(settings.manifest ?? []),
     ...categoryRules(disabledCategories(settings.categories)),
+    ...restrictions(repoRoot, settings).paths.map((pattern) => `-${pattern}`),
   ]);
 }
 
