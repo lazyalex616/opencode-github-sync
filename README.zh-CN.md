@@ -48,6 +48,8 @@ opencode-sync
 
 [自动同步](./docs/setup.zh-CN.md#自动同步)默认每 5 分钟运行一次，关闭 OpenCode 后也有效。想在启动时拉取配置，可以[启用插件](./docs/setup.zh-CN.md#opencode-插件)。
 
+从 4.1 开始，`opencode-sync push --dry-run` 和 `opencode-sync pull --dry-run` 都在临时工作副本中预览。第一次关联仓库时也可以先预览，不会替换本地文件。
+
 从源码构建时还可选用 [Go 调度器](./docs/configuration.zh-CN.md#可选的原生调度)。它监听文件改动并检查远端分支，远端没有变化时无需为每次轮询启动 Node。同步锁、Git 操作和本地恢复都由原来的 Node 核心处理。继续使用定时任务无需安装 Go。
 
 如果 OpenCode 配置目录本身已经是 Git 仓库，关联前可运行 `opencode-sync assess` 做[只读评估](./docs/configuration.zh-CN.md#评估已有配置仓库)。

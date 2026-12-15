@@ -48,6 +48,8 @@ opencode-sync
 
 [Autosync](./docs/setup.md#autosync) runs every five minutes by default, even with OpenCode closed. The [plugin](./docs/setup.md#opencode-plugin) pulls on startup.
 
+In 4.1, `opencode-sync push --dry-run` and `opencode-sync pull --dry-run` use a temporary checkout. You can preview the first link without replacing local files.
+
 Source builds also support an [optional Go companion](./docs/configuration.md#optional-native-scheduling). It watches for edits and checks the remote branch without starting Node for every unchanged poll. The same Node core handles the lock, Git and local recovery. Existing timer installations need no Go toolchain.
 
 Already tracking the OpenCode config directory itself in Git? Run `opencode-sync assess` for a [read-only inventory](./docs/configuration.md#assess-an-existing-worktree) before linking.
