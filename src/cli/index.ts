@@ -121,11 +121,14 @@ async function runSync(action: "push" | "pull", args: Args): Promise<void> {
   const reporter = createCliReporter(spinner);
 
   try {
-    const result = await withSyncLock(roots.config, { waitMs: LOCK_WAIT_MS }, () =>
+    const run = () =>
       action === "push"
         ? push({ force, dryRun, reporter, roots, allowLarge })
-        : pull({ force, dryRun, reporter, roots }),
-    );
+        : pull({ force, dryRun, reporter, roots });
+    const result =
+      dryRun && !fs.existsSync(toolRoot(roots))
+        ? await run()
+        : await withSyncLock(roots.config, { waitMs: LOCK_WAIT_MS }, run);
     spinner.stop();
 
     if (result.sessions) {
@@ -722,7 +725,10 @@ async function main(): Promise<void> {
     return;
   }
   try {
-    const migrated = ensureMigrated(roots);
+    const preview =
+      (args.command === "push" || args.command === "pull") &&
+      (args.flags.has("dry-run") || args.flags.has("n"));
+    const migrated = preview ? undefined : ensureMigrated(roots);
     if (migrated?.movedRepository) {
       info(`Upgraded this machine to the 4.0 layout (${toolRoot(roots)}).`);
       if (migrated.manifestWritten.length > 0) {

@@ -26,7 +26,7 @@ import { commitMessage, hostAlias } from "./host.js";
 import { parseJsonc } from "./jsonc.js";
 import { checkIncomingLayout, checkLayout } from "./layout.js";
 import { compilePattern, effectiveRules, listUnlisted } from "./manifest.js";
-import { ensureMigrated } from "./migrate.js";
+import { ensureMigrated, needsMigration } from "./migrate.js";
 import { loadOverrides } from "./overrides.js";
 import {
   type Roots,
@@ -36,6 +36,7 @@ import {
   getRoots,
   repoDir,
 } from "./paths.js";
+import { withPreviewCheckout } from "./preview.js";
 import { recoveryRoot } from "./recovery.js";
 import {
   LOCAL_RUNTIME_PATHS,
@@ -90,7 +91,7 @@ export interface SyncOptions {
   reporter?: Reporter;
   /** Overwrite the other side on conflict. */
   force?: boolean;
-  /** Compute the result without writing anything to the remote. */
+  /** Preview using a disposable checkout. Do not migrate, publish or apply. */
   dryRun?: boolean;
   /**
    * Called when a push exceeds the large-change limits. Return true to send it
@@ -225,7 +226,11 @@ function configOut(ctx: Context, mode: StageOutMode, label?: string): void {
 
 function prepare(options: SyncOptions): Context {
   const roots = options.roots ?? getRoots();
-  if (!options.fleet) ensureMigrated(roots);
+  if (options.dryRun) {
+    checkLayout(roots);
+    if (needsMigration(roots))
+      throw new SyncError("Dry runs cannot migrate a previous installation");
+  } else if (!options.fleet) ensureMigrated(roots);
   const settings = options.settings ?? loadSettings(roots.config);
   const fleet = requireOwner(settings, options.fleet);
   if (options.fleet && !fleet) throw new SyncError("The local fleet profile is not enabled");
@@ -252,7 +257,7 @@ function prepare(options: SyncOptions): Context {
     allowLarge: options.allowLarge ?? false,
     beforePublish: options.beforePublish,
     beforeSkills: options.beforeSkills,
-    afterFetch: options.afterFetch,
+    afterFetch: options.dryRun ? undefined : options.afterFetch,
     disabled: disabledCategories(settings.categories),
   };
 }
@@ -267,6 +272,15 @@ function toChangedFiles(result: GitResult, excludeRuntime: boolean): ChangedFile
 
 export async function push(options: SyncOptions = {}): Promise<SyncResult> {
   const ctx = prepare(options);
+  if (ctx.dryRun) {
+    return withPreviewCheckout(ctx.root, ctx.branch, ctx.remote, (root) =>
+      preparePush({ ...ctx, root }, options.adopt),
+    );
+  }
+  return preparePush(ctx, options.adopt);
+}
+
+async function preparePush(ctx: Context, adopt = "remote"): Promise<SyncResult> {
   const { root, branch, reporter } = ctx;
 
   if (!fs.existsSync(ctx.roots.config)) {
@@ -274,11 +288,11 @@ export async function push(options: SyncOptions = {}): Promise<SyncResult> {
   }
   fs.mkdirSync(root, { recursive: true });
 
-  const adopt = options.adopt ?? "remote";
   const state = adoptRepo(ctx);
   let mirror = false;
-  if (state === "adopted" && !ctx.dryRun) {
+  if (state === "adopted") {
     if (adopt === "remote") {
+      if (ctx.dryRun) return firstLinkPreview(ctx, "push");
       // The repository's files win the first link. Listed config files are
       // written out (the replaced ones saved to recovery first), and the
       // mirrored trees too: staging this machine's old trees in would
@@ -327,7 +341,10 @@ async function runPush(ctx: Context, mirror: boolean, remoteTip?: string): Promi
       throw new SyncError("The scoped branch has moved. Reconcile before a forced publication.");
     }
   }
-  if (!ctx.dryRun && mark && head && mark !== head) {
+  if (mark && head && mark !== head) {
+    if (ctx.dryRun) {
+      return done("push", true, emptySummary(), [], "Would finish an earlier write-out first");
+    }
     reporter.step("Writing out changes from an earlier sync");
     configOut(ctx, "lagging");
     stageOut(createStageContext(root, ctx.settings, reporter, false, ctx.roots));
@@ -347,12 +364,12 @@ async function runPush(ctx: Context, mirror: boolean, remoteTip?: string): Promi
     });
   });
 
-  const sessions = await maybeExportSessions(ctx);
+  const sessions = ctx.dryRun ? undefined : await maybeExportSessions(ctx);
 
   const added = git(["add", "-A"], { cwd: root });
   if (!added.ok) throw toGitError("Stage", added);
   unstageLocalRuntimePaths(root);
-  untrackMachineFiles(root, ctx.settings.compatibility?.preserveMetadata);
+  untrackMachineFiles(root, ctx.settings.compatibility?.preserveMetadata, ctx.settings);
   untrackPolicyDisabled(ctx);
 
   const staged = git(["diff", "--cached", "--name-status"], { cwd: root });
@@ -400,7 +417,7 @@ async function runPush(ctx: Context, mirror: boolean, remoteTip?: string): Promi
       if (ctx.dryRun) {
         return done(
           "push",
-          false,
+          true,
           summary,
           files,
           `${ahead} local commit(s) waiting to be pushed`,
@@ -421,7 +438,9 @@ async function runPush(ctx: Context, mirror: boolean, remoteTip?: string): Promi
         integrated,
       );
     }
-    if (behind > 0 && !ctx.dryRun) {
+    if (behind > 0) {
+      if (ctx.dryRun)
+        return done("push", true, summary, files, `Would receive ${behind} remote commit(s)`);
       // Nothing of ours to send, but other machines have published. HEAD is an
       // ancestor of the remote, so this is a fast-forward that cannot rewrite
       // anything — and the result must reach the real directories, or the next
@@ -748,8 +767,26 @@ function untrackPolicyDisabled(ctx: Context): void {
 
 export async function pull(options: SyncOptions = {}): Promise<SyncResult> {
   const ctx = prepare(options);
+  if (ctx.dryRun) {
+    return withPreviewCheckout(ctx.root, ctx.branch, ctx.remote, (root) =>
+      runPull({ ...ctx, root }),
+    );
+  }
   fs.mkdirSync(ctx.root, { recursive: true });
   return await runPull(ctx);
+}
+
+function firstLinkPreview(ctx: Context, action: "push" | "pull"): SyncResult {
+  const tree = git(["ls-files", "-z"], { cwd: ctx.root, raw: true });
+  if (!tree.ok) throw toGitError("Preview first link", tree);
+  const count = tree.stdout.split("\0").filter(Boolean).length;
+  return done(
+    action,
+    true,
+    emptySummary(),
+    [],
+    `Would link the existing repository (${count} tracked files) before syncing`,
+  );
 }
 
 async function runPull(ctx: Context): Promise<SyncResult> {
@@ -766,6 +803,7 @@ async function runPull(ctx: Context): Promise<SyncResult> {
         "The sync repository is empty — push from another machine first.",
       );
     }
+    if (ctx.dryRun) return firstLinkPreview(ctx, "pull");
     configOut(ctx, force ? "force" : "adopt", "first-pull");
     stageOut(createStageContext(root, ctx.settings, reporter, force, ctx.roots));
     await bridge(ctx, "file");
@@ -806,7 +844,10 @@ async function runPull(ctx: Context): Promise<SyncResult> {
     // Settle that here; without a recorded mark nothing is known.
     const mark = readStageOutMark(root);
     const head = headCommit(root);
-    if (!ctx.dryRun && mark && head && mark !== head) {
+    if (mark && head && mark !== head) {
+      if (ctx.dryRun) {
+        return done("pull", true, emptySummary(), [], "Would finish an earlier write-out first");
+      }
       reporter.step("Writing out changes from an earlier sync");
       configOut(ctx, "lagging");
       stageOut(createStageContext(root, ctx.settings, reporter, false, ctx.roots));

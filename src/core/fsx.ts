@@ -176,6 +176,8 @@ export function copyDirRecursive(
 }
 
 export interface IncrementalOptions extends CopyOptions {
+  /** Entire top-level entries owned elsewhere. Do not even resolve a junction. */
+  excludeTopLevel?: ReadonlySet<string>;
   /** Delete files in `dst` that no longer exist in `src`. Default true. */
   deleteExtraneous?: boolean;
   /** Refuse to interpret a missing or unreadable source as an empty tree. */
@@ -238,6 +240,7 @@ export function syncDirIncremental(
       return;
     }
     for (const entry of entries) {
+      if (!rel && options.excludeTopLevel?.has(entry.name)) continue;
       const srcPath = path.join(srcAbs, entry.name);
       if (entry.isSymbolicLink()) throw new SymlinkRefusedError("source", srcPath);
       if (entry.isDirectory()) {
@@ -304,6 +307,7 @@ export function syncDirIncremental(
       return;
     }
     for (const entry of entries) {
+      if (!rel && options.excludeTopLevel?.has(entry.name)) continue;
       const childRel = rel ? path.join(rel, entry.name) : entry.name;
       const srcChild = path.join(srcAbs, entry.name);
       const dstChild = path.join(dstDir, childRel);

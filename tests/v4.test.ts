@@ -269,6 +269,48 @@ describe("item projection", () => {
     member(b);
   }, 45000);
 
+  it("leaves an independent installer junction alone but refuses any unexpected link", async () => {
+    const a = machine("studio");
+    select(a, ["studio"]);
+    write(config(a), "{}");
+    const target = path.join(sandbox, "owned-outside");
+    write(path.join(target, "SKILL.md"), "installer content");
+    const link = path.join(a.roots.agents, "solo");
+    fs.symlinkSync(target, link, "junction");
+    write(skill(a), "normal");
+    await push(opts(a));
+    await pull(opts(a, { force: true }));
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(read(path.join(target, "SKILL.md"))).toBe("installer content");
+    expect(tracked(a)).not.toContain("solo/");
+    expect(tracked(a)).toContain(`${item}/SKILL.md`);
+    fs.symlinkSync(target, path.join(a.roots.agents, "unexpected"), "junction");
+    await expect(push(opts(a))).rejects.toThrow(/symlink\/junction/);
+  }, 30000);
+
+  it("withdraws exact non-UTF8 attachments and protects byte-only edits to -text files", async () => {
+    const a = machine("studio");
+    const b = machine("office");
+    select(a, ["studio", "office"]);
+    author(a);
+    const attachment = (m: Machine, store: (m: Machine) => string) =>
+      path.join(path.dirname(store(m)), "sample.dat");
+    for (const store of [skill, bundled]) {
+      write(path.join(path.dirname(store(a)), ".gitattributes"), "*.dat -text\n");
+      fs.writeFileSync(attachment(a, store), Buffer.from([0xff, 0x41, 13, 10]));
+    }
+    await push(opts(a));
+    await pull(opts(b));
+    fs.writeFileSync(attachment(b, bundled), Buffer.from([0xfe, 0x41, 13, 10]));
+    select(a, ["studio"]);
+    await push(opts(a));
+    await pull(opts(b));
+    expect(fs.existsSync(skill(b))).toBe(false);
+    expect(fs.existsSync(attachment(b, skill))).toBe(false);
+    expect(read(bundled(b))).toBe("built in\n");
+    expect(fs.readFileSync(attachment(b, bundled))).toEqual(Buffer.from([0xfe, 0x41, 13, 10]));
+  }, 45000);
+
   it("keeps a customized skill intact when only an attachment was edited or added", async () => {
     const a = machine("studio");
     const b = machine("office");

@@ -397,10 +397,62 @@ describe("push and pull", () => {
     const dry = await push({ settings: settings(), roots: getRoots(), dryRun: true });
     expect(dry.changed).toBe(true);
 
-    // A dry run must not create a commit; the branch still has no history.
-    const head = git(["rev-parse", "--verify", "HEAD"], { cwd: repo(a) });
-    expect(head.ok).toBe(false);
+    expect(fs.existsSync(repo(a))).toBe(false);
+    expect(git(["rev-parse", "--verify", "HEAD"], { cwd: remote }).ok).toBe(false);
   });
+
+  it("does not adopt or write out a remote on the first pull or push preview", async () => {
+    const a = makeMachine("owner");
+    useMachine(a);
+    write(path.join(a.config, "notes.md"), "remote");
+    write(path.join(a.agents, "shared", "SKILL.md"), "remote");
+    await push({ settings: settings(), roots: getRoots() });
+    const b = makeMachine("new");
+    useMachine(b);
+    write(path.join(b.config, "notes.md"), "local");
+    for (const action of [pull, push]) {
+      const result = await action({ settings: settings(), roots: getRoots(), dryRun: true });
+      expect(result.message).toContain("Would link");
+      expect(result.restartRequired).toBe(false);
+      expect(read(path.join(b.config, "notes.md"))).toBe("local");
+      expect(fs.readdirSync(b.agents)).toEqual([]);
+      expect(fs.existsSync(repo(b))).toBe(false);
+    }
+    await pull({ settings: settings(), roots: getRoots() });
+    expect(read(path.join(b.config, "notes.md"))).toBe("remote");
+  }, 30000);
+
+  it("isolates outgoing staging and incoming fetch from the linked checkout", async () => {
+    const a = makeMachine("owner");
+    useMachine(a);
+    write(path.join(a.config, "notes.md"), "remote");
+    await push({ settings: settings(), roots: getRoots() });
+    const b = makeMachine("second");
+    useMachine(b);
+    await pull({ settings: settings(), roots: getRoots() });
+    write(path.join(b.config, "other.md"), "new remote file");
+    await push({ settings: settings(), roots: getRoots() });
+    useMachine(a);
+    const r = repo(a);
+    write(path.join(a.config, "notes.md"), "mine");
+    write(path.join(r, "local.md"), "staged");
+    expect(git(["add", "local.md"], { cwd: r }).ok).toBe(true);
+    write(path.join(r, "local.md"), "unstaged");
+    const info = () => ({
+      head: git(["rev-parse", "HEAD", "origin/main"], { cwd: r }).stdout,
+      index: fs.readFileSync(path.join(r, ".git/index")),
+      fetch: fs.readFileSync(path.join(r, ".git/FETCH_HEAD")),
+      pending: read(path.join(r, "local.md")),
+      checkedOut: read(path.join(r, "notes.md")),
+    });
+    const before = info();
+    const args = { settings: settings(), roots: getRoots(), dryRun: true };
+    expect((await push(args)).files.map((f) => f.path)).toContain("notes.md");
+    expect((await pull(args)).files.map((f) => f.path)).toContain("other.md");
+    expect(info()).toEqual(before);
+    expect(read(path.join(a.config, "notes.md"))).toBe("mine");
+    expect(fs.existsSync(path.join(a.config, "other.md"))).toBe(false);
+  }, 30000);
 });
 
 describe("per-machine overrides", () => {

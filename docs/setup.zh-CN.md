@@ -102,7 +102,7 @@ curl -fsSL https://raw.githubusercontent.com/lazyalex616/opencode-github-sync/ma
 | `opencode-sync config` | 打印本机设置 |
 | `opencode-sync --help` | 列出所有命令，包括会话管理命令 |
 
-- 完成首次同步后，给 `push` 或 `pull` 加上 `--dry-run` 可以预览传输内容。预览推送时工作副本可能会暂存文件。首次拉取即使带上此参数，也可能写入文件。
+- 给 `push` 或 `pull` 加上 `--dry-run` 可以在临时工作副本中预览传输。首次连接只报告仓库文件数，不写入本机配置。预览不会迁移旧版安装、改动现有工作副本、传输会话或推送到远端。配置目录本身是仓库时，请使用 `assess` 检查。
 - 大改动被拦下时，请先检查文件列表。确认无误后，可用 `push --allow-large` 跳过本次检查。
 - `push --force` 可能覆盖远端改动，`pull --force` 可能丢弃本机改动。请先阅读[恢复说明](./troubleshooting.zh-CN.md)。两者都需要输入 `yes` 确认，`--yes` 会跳过确认。
 - 加上 `--lang en` 或 `--lang zh-CN` 可临时切换界面语言。

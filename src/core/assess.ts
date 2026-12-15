@@ -7,7 +7,7 @@ import { rejectLink } from "./fsx.js";
 import { git, parsePorcelainZ } from "./git.js";
 import { parseJsonc } from "./jsonc.js";
 import { hasLegacyWriter } from "./layout.js";
-import { isMachineStatePath } from "./local-state.js";
+import { isMachineStatePath, retainedTuiFiles } from "./local-state.js";
 import { effectiveRules, isIncluded, isReserved } from "./manifest.js";
 import { type Roots, repoDir, toolRoot } from "./paths.js";
 import { restrictions } from "./scopes.js";
@@ -75,7 +75,7 @@ export function assessLayout(roots: Roots, proof?: HandoverEvidence, source = ro
   const worktree = fs.existsSync(path.join(source, ".git"));
   const competing = hasLegacyWriter(source) || fs.existsSync(path.join(toolRoot(roots), ".lock"));
   const index = worktree
-    ? readGit(source, ["ls-files", "--stage", "-z"]).split("\0").filter(Boolean)
+    ? readGit(source, ["ls-files", "--stage", "--eol", "-z"]).split("\0").filter(Boolean)
     : [];
   const modified = worktree
     ? parsePorcelainZ(readGit(source, ["status", "--porcelain=v1", "--untracked-files=all", "-z"]))
@@ -103,13 +103,15 @@ export function assessLayout(roots: Roots, proof?: HandoverEvidence, source = ro
   const mirrorDiff = { equal: 0, missing: 0, different: 0, opaque: 0 };
   const sourcePaths = new Set<string>();
   const extra = settings.compatibility?.legacyMirrors ?? {};
+  const retained = worktree ? retainedTuiFiles(source, settings) : undefined;
   for (const record of index) {
-    const match = /^100[0-7]{3} [0-9a-f]+ 0\t(.+)$/s.exec(record);
+    const match = /^100[0-7]{3} [0-9a-f]+ 0\t([^\t]+)\t(.+)$/s.exec(record);
     if (!match) {
       groups.unsupported++;
       continue;
     }
-    const rel = match[1]!;
+    const exact = /\battr\/-text\b/.test(match[1]!);
+    const rel = match[2]!;
     const [root = "", name = ""] = rel.split("/");
     sourcePaths.add(rel);
     if (metadata.has(rel)) {
@@ -118,7 +120,7 @@ export function assessLayout(roots: Roots, proof?: HandoverEvidence, source = ro
     }
     if (
       (root === "_state" &&
-        isMachineStatePath(rel.slice(7), false, settings.compatibility?.v2Only)) ||
+        isMachineStatePath(rel.slice(7), false, settings.compatibility?.v2Only, retained)) ||
       (root === "_data" && /^(?:opencode\.db|log$|snapshot$|tool-output$)/.test(name)) ||
       generated.test(`/${rel}`) ||
       ["service.json", ".device-identity.json", ".opencode-sync.lock"].includes(rel)
@@ -135,7 +137,7 @@ export function assessLayout(roots: Roots, proof?: HandoverEvidence, source = ro
         const live = bytes(source, rel);
         const peer = bytes(checkout, rel);
         if (!live || !peer) mirrorDiff.missing++;
-        else if (gitBlobId(live) === gitBlobId(peer)) mirrorDiff.equal++;
+        else if (gitBlobId(live, exact) === gitBlobId(peer, exact)) mirrorDiff.equal++;
         else mirrorDiff.different++;
       } else mirrorDiff.opaque++;
       continue;
@@ -152,7 +154,7 @@ export function assessLayout(roots: Roots, proof?: HandoverEvidence, source = ro
     const peer = bytes(checkout, rel);
     if (!live && peer) shadow.targetOnly++;
     else if (live && !peer) shadow.sourceOnly++;
-    else if (live && peer && gitBlobId(live) === gitBlobId(peer)) shadow.equal++;
+    else if (live && peer && gitBlobId(live, exact) === gitBlobId(peer, exact)) shadow.equal++;
     else shadow.different++;
     if (rel === "opencode.json" || rel === "opencode.jsonc") {
       const a = registrations(live);

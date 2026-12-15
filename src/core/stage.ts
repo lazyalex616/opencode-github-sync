@@ -18,7 +18,7 @@ import {
 } from "./fsx.js";
 import { git } from "./git.js";
 import { parseJsonc } from "./jsonc.js";
-import { isMachineStatePath } from "./local-state.js";
+import { isMachineStatePath, retainedTuiFiles } from "./local-state.js";
 import { findConfigFile } from "./overrides.js";
 import { AGENTS_DIR, DATA_DIR, type Roots, STATE_DIR, getRoots } from "./paths.js";
 import { saveToRecovery } from "./recovery.js";
@@ -26,7 +26,7 @@ import { appliedProjection, readStageOutMark, readStageOutMarkTime } from "./rep
 import type { Reporter } from "./reporter.js";
 import { type Restrictions, previousRestrictions, restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
-import { skillTree, unchangedSkill } from "./skill-tree.js";
+import { type SkillTree, skillTree, unchangedSkill } from "./skill-tree.js";
 import { timed } from "./timings.js";
 import { isLocalOwned, mergeLockSkills, upstreamNames } from "./upstream.js";
 
@@ -103,10 +103,11 @@ function recoverChanges(ctx: StageContext, tree: string) {
 
 function stateCopyOptions(ctx: StageContext, toLive = false) {
   const mark = toLive && !ctx.force ? readStageOutMarkTime(ctx.repoRoot) : 0;
+  const retained = retainedTuiFiles(ctx.repoRoot, ctx.settings);
   return {
     beforeChange: toLive ? recoverChanges(ctx, "state") : undefined,
     exclude: (rel: string, dir: boolean) => {
-      if (isMachineStatePath(rel, dir, ctx.settings.compatibility?.v2Only)) return true;
+      if (isMachineStatePath(rel, dir, ctx.settings.compatibility?.v2Only, retained)) return true;
       if (dir || !mark) return false;
       try {
         const stat = fs.lstatSync(path.join(ctx.roots.state, rel));
@@ -207,7 +208,7 @@ export function stageIn(ctx: StageContext): void {
             if (
               !proof?.skills ||
               proof.machine !== ctx.sending.machine ||
-              owned.get(rel.split(path.sep).join("/")) !== gitBlobId(fs.readFileSync(target))
+              !owned.matches(rel.split(path.sep).join("/"), fs.readFileSync(target))
             )
               throw new Error(`Unverified skill deletion: ${rel}`);
           }
@@ -216,7 +217,8 @@ export function stageIn(ctx: StageContext): void {
       syncDirIncremental(roots.agents, repoAgents, {
         excludeFiles: new Set([".git", SKILL_LOCK]),
         excludeDirs: skip,
-        exclude: (rel, dir) => topLevel(excluded)(rel) || (dir && isGeneratedSkillDir(ctx, rel)),
+        excludeTopLevel: excluded,
+        exclude: (rel, dir) => dir && isGeneratedSkillDir(ctx, rel),
         requireSource: true,
       });
     }
@@ -230,11 +232,6 @@ export function stageIn(ctx: StageContext): void {
   }
 
   stageExtraPathsIn(ctx);
-}
-
-/** An `exclude` callback matching top-level directories by name. */
-function topLevel(names: Set<string>) {
-  return (rel: string): boolean => !rel.includes("/") && names.has(rel);
 }
 
 function skillFilters(ctx: StageContext) {
@@ -490,7 +487,7 @@ function writeExternalTrees(ctx: StageContext): void {
     const mark = readStageOutMark(repoRoot);
     const previous = previousRestrictions(repoRoot, settings, mark);
     const proof = appliedProjection(repoRoot, mark);
-    const owned = proof?.skills && previous ? skillTree(repoRoot, mark) : new Map<string, string>();
+    const owned = skillTree(repoRoot, proof?.skills && previous ? mark : undefined);
     if (previous) {
       for (const key of owned.keys())
         if (previous.skills.has(key.split("/")[0]!)) owned.delete(key);
@@ -506,13 +503,12 @@ function writeExternalTrees(ctx: StageContext): void {
     reconcileRemovedSkills(ctx, repoAgents, excluded, withdraw, owned);
     if (fs.existsSync(repoAgents)) {
       const baseline = ctx.stagedHead ? skillTree(repoRoot, ctx.stagedHead) : owned;
-      const skip = topLevel(excluded);
       syncDirIncremental(repoAgents, roots.agents, {
         beforeChange: !force ? recoverChanges(ctx, "skills") : undefined,
         excludeFiles: new Set([SKILL_LOCK, ".git"]),
         excludeDirs: skillSkipDirs(settings),
+        excludeTopLevel: excluded,
         exclude: (rel, dir) => {
-          if (skip(rel)) return true;
           if (dir) return isGeneratedSkillDir(ctx, rel);
           const local = path.join(roots.agents, rel);
           rejectLink(local, "target");
@@ -521,7 +517,7 @@ function writeExternalTrees(ctx: StageContext): void {
           if (!fs.existsSync(local)) return !force && !joining && baseline.has(rel);
           if (sameBytes(local, path.join(repoAgents, rel))) return true;
           if (joining) throw new Error(`Local change conflicts with joining skill: ${name}`);
-          if (!force && mark && gitBlobId(fs.readFileSync(local)) !== baseline.get(rel)) {
+          if (!force && mark && !baseline.matches(rel, fs.readFileSync(local))) {
             ctx.reporter.detail(`Kept local skill edit: ${rel}`);
             return true;
           }
@@ -545,7 +541,7 @@ function reconcileRemovedSkills(
   repo: string,
   excluded: Set<string>,
   withdraw: Set<string>,
-  owned: Map<string, string>,
+  owned: SkillTree,
 ) {
   if (!owned.size || !fs.existsSync(ctx.roots.agents)) return;
   rejectLink(ctx.roots.agents, "target");
@@ -558,11 +554,11 @@ function reconcileRemovedSkills(
     if (!withdraw.has(name) && (excluded.has(name) || fs.existsSync(path.join(repo, rel))))
       continue;
     const source = path.join(ctx.roots.agents, rel);
-    if (gitBlobId(fs.readFileSync(source)) !== owned.get(key)) {
+    if (!owned.matches(key, fs.readFileSync(source))) {
       ctx.reporter.detail(`Kept local edit: ${key}`);
       continue;
     }
-    plan.push({ source, rel: path.join("skills", rel), name, hash: owned.get(key) });
+    plan.push({ source, rel: path.join("skills", rel), name, key });
   }
   if (!plan.length) return;
   const saved = saveToRecovery(
@@ -575,7 +571,7 @@ function reconcileRemovedSkills(
   if (!saved) return;
   for (const item of plan) {
     if (
-      gitBlobId(fs.readFileSync(path.join(saved, item.rel))) !== item.hash ||
+      !owned.matches(item.key, fs.readFileSync(path.join(saved, item.rel))) ||
       !sameBytes(item.source, path.join(saved, item.rel))
     )
       continue;

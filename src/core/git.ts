@@ -14,6 +14,8 @@ export interface GitResult {
 
 export interface GitOptions {
   cwd: string;
+  /** A path list for a synchronous command accepting --stdin. */
+  input?: string;
   /** Keep leading whitespace and final newlines when a blob is the result. */
   raw?: boolean;
   /** Allow git to prompt on the terminal. Off by default so we never hang. */
@@ -51,6 +53,7 @@ export function git(args: string[], options: GitOptions): GitResult {
   try {
     const stdout = execFileSync("git", [...BASE_ARGS, ...args], {
       cwd: options.cwd,
+      input: options.input,
       encoding: "utf8",
       stdio: "pipe",
       timeout: options.timeoutMs ?? 0,

@@ -4,7 +4,7 @@ import { ensureFile, writeIfDiffers } from "./fsx.js";
 import { type GitResult, git, isGitRepo, toGitError } from "./git.js";
 import { hostAlias } from "./host.js";
 import { checkIncomingLayout, hasLegacyWriter, layoutError } from "./layout.js";
-import { MACHINE_STATE_DIRS, MACHINE_STATE_FILES } from "./local-state.js";
+import { MACHINE_STATE_DIRS, MACHINE_STATE_FILES, retainedTuiFiles } from "./local-state.js";
 import { sharedManifestLines } from "./manifest.js";
 import { AGENTS_DIR, DATA_DIR, SESSIONS_DIR, STATE_DIR } from "./paths.js";
 import { OVERRIDES_FILE, POLICY_FILE, SETTINGS_FILE, type Settings } from "./settings.js";
@@ -99,19 +99,25 @@ export const UNTRACKED_MACHINE_GLOBS = [
 ];
 
 /** Remove machine files from the index if a previous version committed them. */
-export function untrackMachineFiles(root: string, preserveHistory = false): void {
+export function untrackMachineFiles(
+  root: string,
+  preserveHistory = false,
+  settings?: Settings,
+): void {
   // During adoption, leave any pre-existing excluded blob exactly at HEAD.
   // Untracking a legacy peer's bytes is itself a repository-wide deletion.
   const action =
     preserveHistory && headCommit(root)
       ? ["reset", "-q", "HEAD"]
       : ["rm", "-r", "-q", "--cached", "--ignore-unmatch"];
+  const retained = preserveHistory ? [...retainedTuiFiles(root, settings)] : [];
   const result = git(
     [
       ...action,
       "--",
       ...UNTRACKED_MACHINE_FILES.map((p) => `:(top,literal)${p}`),
       ...UNTRACKED_MACHINE_GLOBS.map((p) => `:(top,glob)${p}`),
+      ...retained.map((name) => `:(top,exclude,literal)${STATE_DIR}/latest/tui/${name}`),
     ],
     { cwd: root },
   );
@@ -312,7 +318,7 @@ export const REPO_DIRS = { DATA_DIR, STATE_DIR, AGENTS_DIR, SESSIONS_DIR };
  * commit makes the gap detectable. It lives in `.git/info/` because that is
  * per-clone, never tracked, and survives `reset --hard`.
  */
-function stageOutMarkPath(root: string): string {
+export function stageOutMarkPath(root: string): string {
   return path.join(root, ".git", "info", "opencode-sync-stage-out");
 }
 

@@ -130,6 +130,8 @@ export interface Settings {
     fleet?: boolean;
     v2Only?: boolean;
     legacyMirrors?: Record<string, string>;
+    /** Local, reviewed filenames already tracked under _state/latest/tui. */
+    retainedTuiFiles?: string[];
     structuralMerge?: boolean;
     recovery?: boolean;
     registeredInstalls?: boolean;

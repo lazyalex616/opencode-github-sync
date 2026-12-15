@@ -18,9 +18,11 @@ import { parseJsonc } from "../src/core/jsonc.js";
 import { ensureMigrated } from "../src/core/migrate.js";
 import { type Roots, repoDir, toolRoot } from "../src/core/paths.js";
 import { listRecovery, pruneManagedRecovery, saveToRecovery } from "../src/core/recovery.js";
-import { readStageOutMark } from "../src/core/repo.js";
+import { readStageOutMark, untrackMachineFiles } from "../src/core/repo.js";
+import { silentReporter } from "../src/core/reporter.js";
 import { resolvePolicy } from "../src/core/scopes.js";
 import { defaultSettings, saveSettings } from "../src/core/settings.js";
+import { createStageContext, stageIn, stageOut } from "../src/core/stage.js";
 import { mergeStructured } from "../src/core/structured.js";
 import { pull, push } from "../src/core/sync.js";
 import { planRegistryMigration } from "../src/core/upstream.js";
@@ -93,6 +95,46 @@ function snapshot(root: string) {
 }
 
 describe("legacy assessment", () => {
+  it("retains only explicitly selected, previously tracked UI preferences for a fleet", () => {
+    const old = legacy();
+    const roots = machine("target");
+    const repo = old.config;
+    const pref = (root: string, name: string) => path.join(root, "latest/tui", name);
+    const mirror = path.join(repo, "_state");
+    write(pref(mirror, "view.json"), "old");
+    write(pref(mirror, "other.json"), "other");
+    git(repo, "add", "_state");
+    git(repo, "commit", "-qm", "prior preferences");
+    const s = defaultSettings();
+    s.includeSkills = false;
+    s.compatibility = {
+      fleet: true,
+      preserveMetadata: true,
+      v2Only: true,
+      retainedTuiFiles: ["view.json", "new.json"],
+    };
+    for (const name of ["view.json", "new.json", "other.json", "tabs.json"]) {
+      write(pref(roots.state, name), "local");
+    }
+    const ctx = createStageContext(repo, s, silentReporter, false, roots);
+    stageIn(ctx);
+    git(repo, "add", "-A");
+    untrackMachineFiles(repo, true, s);
+    expect(git(repo, "diff", "--cached", "--name-only")).toBe("_state/latest/tui/view.json");
+    expect(fs.existsSync(pref(mirror, "new.json"))).toBe(false);
+    expect(fs.existsSync(pref(mirror, "tabs.json"))).toBe(false);
+    write(pref(mirror, "view.json"), "incoming");
+    stageOut(ctx);
+    expect(fs.readFileSync(pref(roots.state, "view.json"), "utf8")).toBe("incoming");
+    for (const name of ["tabs.json", "new.json", "other.json"]) {
+      expect(fs.readFileSync(pref(roots.state, name), "utf8")).toBe("local");
+    }
+    for (const name of ["tabs.json", "service.json", "../view.json"]) {
+      s.compatibility.retainedTuiFiles = [name];
+      expect(() => stageIn(ctx)).toThrow(/Invalid retained/);
+    }
+  });
+
   it("reports coverage, scoped differences and a busy owner without writing the index or running integrations", async () => {
     const roots = legacy();
     const c = roots.config;

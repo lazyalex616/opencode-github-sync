@@ -16,7 +16,7 @@ import {
 import { requireOwner } from "./fleet.js";
 import { git } from "./git.js";
 import { checkLayout } from "./layout.js";
-import { MACHINE_STATE_DIRS, MACHINE_STATE_FILES } from "./local-state.js";
+import { MACHINE_STATE_DIRS, MACHINE_STATE_FILES, retainedTuiFiles } from "./local-state.js";
 import { MANIFEST_FILE } from "./manifest.js";
 import { type Roots, repoDir } from "./paths.js";
 import { headCommit, readStageOutMark } from "./repo.js";
@@ -141,7 +141,9 @@ function workerPlan(roots: Roots, settings: Settings, now: number) {
     control: settingsPath(roots.config),
     wake,
     ignorePaths: [
-      path.join(roots.state, "latest", "tui"),
+      retainedTuiFiles(repo, settings).size
+        ? path.join(roots.state, "latest", "tui", "tabs.json")
+        : path.join(roots.state, "latest", "tui"),
       ...[...scope.skills].map((name) => path.join(roots.agents, name)),
     ],
     head: known,

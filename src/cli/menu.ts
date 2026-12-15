@@ -514,6 +514,11 @@ async function preview(ctx: Ctx): Promise<boolean> {
   const outFiles = out.files;
   const inFiles = incoming?.files ?? [];
   if (outFiles.length === 0 && inFiles.length === 0) {
+    if (out.changed || incoming?.changed) {
+      info(out.changed ? out.message : incoming!.message);
+      return ctx.ui.confirm(t("previewConfirm"), true);
+    }
+    if (!incoming) throw new Error(t("previewFailed"));
     ok(t("previewNothing"));
     return false;
   }

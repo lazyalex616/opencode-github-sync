@@ -422,7 +422,7 @@ export function configStageOut(ctx: ConfigSyncContext, options: StageOutOptions)
         checked.set(prefix, unchangedSkill(ctx.roots.config, prefix, hashes));
       if (!checked.get(prefix)) continue;
       const local = read(ctx.roots.config, rel);
-      if (!local || blob(local) !== hashes.get(rel))
+      if (!local || !hashes.matches(rel, local))
         throw new Error("Bundled skill changed during withdrawal");
       plan.push({ rel, local, content: null });
       retired.add(rel);

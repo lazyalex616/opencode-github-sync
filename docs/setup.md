@@ -102,7 +102,7 @@ Run `opencode-sync` or `opencode-sync menu`. Use arrows or hotkeys to navigate, 
 | `opencode-sync config` | Print this machine’s settings |
 | `opencode-sync --help` | List all commands, including session controls |
 
-- After the first sync, add `--dry-run` to `push` or `pull` to preview a transfer. A push preview can stage files in the working copy. The first pull can apply files even with this flag.
+- Add `--dry-run` to `push` or `pull` to preview a transfer in a temporary checkout. The first link reports the repository size without applying it. A preview does not migrate an older installation, update your working copy, transfer sessions or publish. Use `assess` for an existing configuration repository.
 - Review a blocked push before using `push --allow-large` to bypass the size guard.
 - `push --force` can overwrite remote changes. `pull --force` can discard local work. Both require typing `yes` unless you pass `--yes`. See [recovery](./troubleshooting.md) first.
 - Pass `--lang en` or `--lang zh-CN` for one run.
