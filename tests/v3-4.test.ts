@@ -220,6 +220,52 @@ describe("downloaded skills from upstream", () => {
     expect(summary.recorded).toEqual([]);
   });
 
+  it("filters snapshot removals, installs, pinned updates and local takeovers before maintenance", () => {
+    const r = roots();
+    const deps = {
+      install: vi.fn(() => ({ ok: false })),
+      update: vi.fn((_names: string[]) => ({ ok: true })),
+    };
+    const s = enabled();
+    s.machineAlias = "portable";
+    const options = { roots: r, repoRoot: r.config, settings: s, alias: "portable", deps };
+    const entries = {
+      retired: GH("retired"),
+      own: LOCAL,
+      pin: GH("pin", { ref: "v1" }),
+      ordinary: GH("ordinary"),
+    };
+    for (const name of Object.keys(entries)) addSkill(r, name);
+    write(lockPath(r), JSON.stringify({ skills: entries }));
+    const now = Date.now();
+    reconcileUpstream({ ...options, now });
+    expect(deps.update).toHaveBeenCalledWith(["ordinary", "retired"]);
+    fs.rmSync(path.join(r.agents, "retired"), { recursive: true });
+    write(
+      path.join(r.config, "_upstream", "hidden.json"),
+      JSON.stringify({
+        state: "installed",
+        at: new Date(now).toISOString(),
+        by: "peer",
+        entry: GH("hidden"),
+      }),
+    );
+    write(
+      path.join(r.config, "opencode-sync.policy.jsonc"),
+      JSON.stringify({ items: { skills: { hidden: ["peer"], retired: false } } }),
+    );
+    const result = reconcileUpstream({ ...options, now: now + 25 * 3600000 });
+    expect(result.failed).toEqual([]);
+    expect(readRecords(r.config).retired?.state).toBe("installed");
+    expect(deps.install).not.toHaveBeenCalled();
+    expect(deps.update).toHaveBeenLastCalledWith(["ordinary"]);
+    fs.renameSync(r.agents, `${r.agents}-offline`);
+    expect(reconcileUpstream({ ...options, now: now + 50 * 3600000 }).failed[0]).toMatch(
+      /missing/i,
+    );
+    expect(readRecords(r.config).ordinary?.state).toBe("installed");
+  });
+
   it("records, installs, removes and leaves taken-over skills alone", () => {
     const r = roots();
     addSkill(r, "a");
@@ -287,6 +333,53 @@ describe("downloaded skills from upstream", () => {
     });
     records = readRecords(r.config);
     expect(records.b?.state).toBe("removed");
+  });
+
+  it("withdraws only unchanged upstream installations and does not record a scope exit as removal", () => {
+    const r = roots();
+    const now = Date.now();
+    const names = ["withdraw", "custom", "local"];
+    for (const name of names)
+      write(
+        path.join(r.config, "_upstream", `${name}.json`),
+        JSON.stringify({
+          state: "installed",
+          at: new Date(now).toISOString(),
+          by: "owner",
+          entry: GH(name),
+        }),
+      );
+    const skills: Record<string, unknown> = {};
+    const deps: UpstreamDeps = {
+      install: (name) => {
+        addSkill(r, name);
+        skills[name] = GH(name);
+        write(lockPath(r), JSON.stringify({ skills }));
+        return { ok: true };
+      },
+      update: () => ({ ok: true }),
+    };
+    const args = { roots: r, settings: enabled(), alias: "peer", repoRoot: r.config, deps };
+    expect(reconcileUpstream({ ...args, now }).installed.sort()).toEqual(names.slice().sort());
+    write(path.join(r.agents, "custom", "SKILL.md"), "my change");
+    write(
+      path.join(r.config, "opencode-sync.policy.jsonc"),
+      JSON.stringify({
+        items: { skills: { withdraw: ["owner"], custom: ["owner"], local: false } },
+      }),
+    );
+    const after = reconcileUpstream({ ...args, now: now + 1000 });
+    expect(after.removed).toEqual(["withdraw"]);
+    expect(after.installed).toEqual([]);
+    expect(after.recorded).toEqual([]);
+    expect(readRecords(r.config).withdraw?.state).toBe("installed");
+    expect(fs.existsSync(path.join(r.agents, "withdraw"))).toBe(false);
+    expect(fs.readFileSync(path.join(r.agents, "custom", "SKILL.md"), "utf8")).toBe("my change");
+    expect(fs.existsSync(path.join(r.agents, "local"))).toBe(true);
+    expect(Object.keys(JSON.parse(fs.readFileSync(lockPath(r), "utf8")).skills).sort()).toEqual([
+      "custom",
+      "local",
+    ]);
   });
 
   it("retries a failed install at most hourly", () => {

@@ -83,6 +83,8 @@ export interface SessionSettings {
 export interface AutosyncSettings {
   /** Opt-in. Only a machine that turned this on ever syncs unattended. */
   enabled: boolean;
+  /** Local owner. Absent on existing installations: the OS timer remains authoritative. */
+  scheduler?: "timer" | "native";
   /** Minutes between scheduled runs. Minimum 2. */
   intervalMinutes: number;
   /** Seconds the synced trees must be quiet before a push. */
@@ -123,6 +125,16 @@ export interface SyncCategories {
 
 export interface Settings {
   repo: RepoSettings;
+  /** Explicitly local: never infer an installation's major version from a peer. */
+  compatibility?: {
+    fleet?: boolean;
+    v2Only?: boolean;
+    legacyMirrors?: Record<string, string>;
+    structuralMerge?: boolean;
+    recovery?: boolean;
+    registeredInstalls?: boolean;
+    preserveMetadata?: boolean;
+  };
   /** Stable alias for this machine used in commit messages. */
   machineAlias?: string;
   /** Sync `auth.json` / `account.json`. Requires a private repository. */
@@ -346,6 +358,11 @@ export function loadSettings(configRoot = getConfigRoot()): Settings {
     settings = mergeSettings(withPolicy, parsed ?? {});
   }
   const paused = Number(readRuntime(configRoot).pausedUntil);
+  if (
+    settings.autosync.scheduler !== undefined &&
+    !["native", "timer"].includes(settings.autosync.scheduler)
+  )
+    throw new Error("Invalid local autosync scheduler");
   settings.autosync.pausedUntil = Number.isFinite(paused) && paused > 0 ? paused : 0;
   return settings;
 }

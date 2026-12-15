@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { git } from "./git.js";
 import { parseJsonc } from "./jsonc.js";
+import { checkLayout } from "./layout.js";
 import { DEFAULT_MANIFEST, MANIFEST_FILE, legacyExtras } from "./manifest.js";
 import {
   AGENTS_DIR,
@@ -67,7 +68,10 @@ export function needsMigration(roots: Roots): boolean {
 
 /** Upgrade a 3.x machine if it still has the 3.x layout. Cheap when not. */
 export function ensureMigrated(roots: Roots): MigrationResult | undefined {
-  if (!needsMigration(roots)) return undefined;
+  if (!needsMigration(roots)) {
+    checkLayout(roots);
+    return undefined;
+  }
   return migrateFrom3x(roots);
 }
 
@@ -94,6 +98,7 @@ function trackedRootEntries(repo: string): string[] {
 }
 
 export function migrateFrom3x(roots: Roots): MigrationResult | undefined {
+  checkLayout(roots, true);
   const tool = toolRoot(roots);
   const repo = repoDir(roots);
   fs.mkdirSync(tool, { recursive: true });

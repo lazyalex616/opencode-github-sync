@@ -48,6 +48,10 @@ opencode-sync
 
 [Autosync](./docs/setup.md#autosync) runs every five minutes by default, even with OpenCode closed. The [plugin](./docs/setup.md#opencode-plugin) pulls on startup.
 
+Source builds also support an [optional Go companion](./docs/configuration.md#optional-native-scheduling). It watches for edits and checks the remote branch without starting Node for every unchanged poll. The same Node core handles the lock, Git and local recovery. Existing timer installations need no Go toolchain.
+
+Already tracking the OpenCode config directory itself in Git? Run `opencode-sync assess` for a [read-only inventory](./docs/configuration.md#assess-an-existing-worktree) before linking.
+
 <p align="center">
   <a href="./docs/images/en/08-autosync-decisions.png"><img src="./docs/images/en/08-autosync-decisions.png" width="880" alt="After 60 quiet seconds, autosync pushes and receives. During edits it only pulls if there are no pending changes, a previous write is recorded and the remote has updates. Otherwise it skips the run."></a>
 </p>
@@ -56,22 +60,19 @@ opencode-sync
 
 Choose categories in **What to sync**. Run [`opencode-sync manifest`](./docs/configuration.md#manifest) to inspect file rules.
 
-To limit a skill and its MCP entry to particular machines, set distinct `machineAlias` values in each machine's `machine.jsonc`. In the sync repository's `opencode-sync.policy.jsonc`, for example:
+Give each computer its own `machineAlias` in `machine.jsonc`. In the sync checkout's `opencode-sync.policy.jsonc`, choose audiences independently for any MCP and skill. This example shares a server on two desktops but keeps the same-named skill local:
 
 ```jsonc
 {
   "groups": { "desks": ["studio", "office"] },
-  "scopes": {
-    "design": {
-      "machines": ["@desks"],
-      "skills": ["design-tool"],
-      "keys": { "opencode.jsonc": [["mcp", "servers", "design.tool"]] }
-    }
+  "items": {
+    "mcp": { "design.tool": ["@desks"] },
+    "skills": { "design.tool": false, "notes": true }
   }
 }
 ```
 
-Use exact aliases or `@group` references. A scope can also narrow manifest `paths` (patterns without signs) and `extraPaths` (exact entries). Repeating an identical selector grants it to the union of the listed machines. Other machines leave those files alone and preserve the shared keys on push. A normal pull moves previously synced, unchanged skill files to local recovery on removal. Locally edited skill files stay local and may be shared again if still in scope. This controls what is applied, **not** who can read Git history. Upgrade all clients before relying on scopes.
+Preview with `opencode-sync scope --machine office`. Omit a name to inherit, use `true` for all eligible computers, `false` for independent copies, or a nonempty alias/group list. This does not start an MCP or install its executable. [Item rules](./docs/configuration.md#mcp-and-skill-audiences) narrow older `scopes` rules. Unchanged managed copies can be withdrawn to recovery; personal edits are protected. Git history remains readable to repository users. Upgrade every reader before relying on this policy.
 
 | Data | Default |
 | --- | :---: |

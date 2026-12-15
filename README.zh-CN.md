@@ -48,6 +48,10 @@ opencode-sync
 
 [自动同步](./docs/setup.zh-CN.md#自动同步)默认每 5 分钟运行一次，关闭 OpenCode 后也有效。想在启动时拉取配置，可以[启用插件](./docs/setup.zh-CN.md#opencode-插件)。
 
+从源码构建时还可选用 [Go 调度器](./docs/configuration.zh-CN.md#可选的原生调度)。它监听文件改动并检查远端分支，远端没有变化时无需为每次轮询启动 Node。同步锁、Git 操作和本地恢复都由原来的 Node 核心处理。继续使用定时任务无需安装 Go。
+
+如果 OpenCode 配置目录本身已经是 Git 仓库，关联前可运行 `opencode-sync assess` 做[只读评估](./docs/configuration.zh-CN.md#评估已有配置仓库)。
+
 <p align="center">
   <a href="./docs/images/zh-CN/08-autosync-decisions.png"><img src="./docs/images/zh-CN/08-autosync-decisions.png" width="880" alt="配置和技能目录静置 60 秒后推送并接收。仍在写入时，只有本机无待同步改动、有上次写回记录且远端有更新才拉取，否则跳过。"></a>
 </p>
@@ -56,22 +60,19 @@ opencode-sync
 
 运行 [`opencode-sync manifest`](./docs/configuration.zh-CN.md#同步清单) 查看文件规则，或在「同步哪些内容」里勾选类别。
 
-要把某个技能和 MCP 条目限定在几台电脑上，先在各自的 `machine.jsonc` 里设置不同的 `machineAlias`，然后在同步仓库的 `opencode-sync.policy.jsonc` 中写入规则，例如：
+在各台电脑的 `machine.jsonc` 里设置不同的 `machineAlias`，然后在同步工作副本的 `opencode-sync.policy.jsonc` 里分别指定每个 MCP 和技能的范围。下面的规则只在两台电脑间共享服务器，同名技能由各台电脑独立管理：
 
 ```jsonc
 {
   "groups": { "desks": ["studio", "office"] },
-  "scopes": {
-    "design": {
-      "machines": ["@desks"],
-      "skills": ["design-tool"],
-      "keys": { "opencode.jsonc": [["mcp", "servers", "design.tool"]] }
-    }
+  "items": {
+    "mcp": { "design.tool": ["@desks"] },
+    "skills": { "design.tool": false, "notes": true }
   }
 }
 ```
 
-可直接填别名或引用 `@组名`。还可用 `paths` 缩小清单范围（不带正负号的匹配模式），用 `extraPaths` 限定额外路径（精确匹配）。同一项出现在多条规则时，取机器名单的并集。范围外的电脑不读写这些普通文件，推送时保留仓库中的受限键。正常拉取时，曾经同步且未改动的技能文件在被移除时进入本机恢复目录；本机改过的文件会保留，仍在范围内时可能再次上传。规则控制的是哪些内容生效，**不能限制谁能读 Git 历史**。使用前请先让所有客户端升级到支持此功能的版本。
+用 `opencode-sync scope --machine office` 预览。省略条目就沿用原有规则，`true` 表示所有符合条件的电脑，`false` 表示各机独立，非空列表可指定别名或组。[条目规则](./docs/configuration.zh-CN.md#mcp-和技能的同步范围)会与原有 `scopes` 限制取交集。规则不会启动 MCP 或安装其程序。退出范围时，只有能确认曾下发且未改动的副本才会被收回到恢复目录。仓库用户仍可读取 Git 历史。使用前请先升级所有客户端。
 
 | 同步内容 | 默认 |
 | --- | :---: |

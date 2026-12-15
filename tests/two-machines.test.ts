@@ -8,11 +8,13 @@ import { compareWithRemote } from "../src/core/compare.js";
 import { git } from "../src/core/git.js";
 import { LargeChangeError } from "../src/core/guard.js";
 import { fileHistory, listDevices, restoreFile } from "../src/core/history.js";
+import { acquireSyncLock, releaseSyncLock } from "../src/core/lock.js";
 import { type Roots, repoDir, toolRoot } from "../src/core/paths.js";
 import { listRecovery } from "../src/core/recovery.js";
 import { CollectingReporter } from "../src/core/reporter.js";
 import { type Settings, defaultSettings, runtimePath, saveSettings } from "../src/core/settings.js";
 import { pull, push } from "../src/core/sync.js";
+import { workerReply } from "../src/core/worker.js";
 
 /**
  * Two simulated machines, each with its own set of roots, syncing through a
@@ -104,6 +106,89 @@ const repo = (m: Machine): string => repoDir(m.roots);
 const resetRunState = (m: Machine): void => fs.rmSync(runtimePath(m.roots.config), { force: true });
 
 describe("autosync between two machines", () => {
+  it("only accepts a versioned native wake on an opted-in, unpaused, unlocked machine", async () => {
+    const m = machine("office");
+    const file = path.join(m.roots.config, "opencode.json");
+    write(file, '{"model":"private-sentinel"}');
+    await pushFrom(m);
+    settle(m);
+    const deps = defaultDeps(m.roots, {
+      home: sandbox,
+      notify: () => false,
+      sleep: async () => {
+        throw new Error("idle wake staggered");
+      },
+    });
+    const run = (patch: object = {}) =>
+      workerReply(
+        JSON.stringify({ version: 1, generation: 8, reason: "change", ...patch }),
+        m.roots,
+        () => deps,
+      );
+    for (const patch of [
+      { version: 2 },
+      { reason: "force" },
+      { force: true },
+      { generation: -1 },
+      { command: "anything" },
+    ]) {
+      expect((await run(patch)).status).toBe("rejected");
+    }
+    expect((await workerReply(" ".repeat(1025), m.roots, () => deps)).status).toBe("rejected");
+    expect((await run()).status).toBe("disabled");
+    m.settings.autosync.scheduler = "native";
+    saveSettings(m.settings, m.roots.config);
+    const info = await run({ reason: "plan" });
+    expect(info).toMatchObject({
+      version: 1,
+      generation: 8,
+      status: "ready",
+      plan: { branch: "main", pollMs: 60000, fullMs: 900000 },
+    });
+    expect(JSON.stringify(info)).not.toContain("private-sentinel");
+    expect(JSON.stringify(info)).not.toContain("remote.git");
+    expect((await runAutosync(deps, "native")).action).toBe("skip");
+    expect(readState(m.roots).lastAttemptAt).toBeUndefined();
+    const lock = acquireSyncLock(m.roots.config);
+    expect(lock).not.toBeNull();
+    try {
+      expect((await run()).status).toBe("deferred");
+    } finally {
+      releaseSyncLock(lock);
+    }
+    m.settings.autosync.pausedUntil = Date.now() + 300000;
+    saveSettings(m.settings, m.roots.config);
+    expect((await run()).retryMs).toBeGreaterThan(200000);
+    resetRunState(m);
+    delete process.env.OPENCODE_SYNC_NO_STAGGER;
+    deps.random = () => 0.6;
+    expect(await run({ reason: "full" })).toMatchObject({ status: "ok", changed: false });
+    resetRunState(m);
+    write(file, '{"model":"pending-edit"}');
+    settle(m);
+    const before = git(["rev-parse", "HEAD"], { cwd: repo(m) }).stdout;
+    deps.sleep = async () => {
+      m.settings.autosync.pausedUntil = Date.now() + 300000;
+      saveSettings(m.settings, m.roots.config);
+    };
+    expect((await run()).status).toBe("deferred");
+    expect(git(["rev-parse", "HEAD"], { cwd: repo(m) }).stdout).toEqual(before);
+    expect(read(file)).toContain("pending-edit");
+    resetRunState(m);
+    deps.sleep = async () => {
+      write(file, '{"model":"changed-during-stagger"}');
+    };
+    expect((await run()).status).toBe("deferred");
+    expect(git(["rev-parse", "HEAD"], { cwd: repo(m) }).stdout).toEqual(before);
+    resetRunState(m);
+    settle(m);
+    deps.sleep = async () => {};
+    expect(await run()).toMatchObject({ status: "ok", changed: true });
+    expect(git(["show", "origin/main:opencode.json"], { cwd: repo(m) }).stdout).toContain(
+      "changed-during-stagger",
+    );
+  }, 45000);
+
   it("propagates an edit from A to B through scheduled runs", async () => {
     const a = machine("alpha");
     const b = machine("beta");
@@ -188,6 +273,18 @@ describe("autosync between two machines", () => {
 });
 
 describe("push race", () => {
+  it("keeps a rejected initial commit pending and publishes it on the next eligible run", async () => {
+    const m = machine("first");
+    const hook = path.join(remote, "hooks", "pre-receive");
+    fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    write(path.join(m.roots.config, "opencode.jsonc"), '{"model":"pending"}');
+    await expect(pushFrom(m)).rejects.toThrow(/push/i);
+    const commit = git(["rev-parse", "HEAD"], { cwd: repo(m) }).stdout;
+    fs.rmSync(hook);
+    expect((await pushFrom(m)).changed).toBe(true);
+    expect(git(["rev-parse", "main"], { cwd: remote }).stdout).toBe(commit);
+  });
+
   it("rebases and retries when another machine published in between", async () => {
     const a = machine("alpha");
     const b = machine("beta");

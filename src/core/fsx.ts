@@ -178,6 +178,10 @@ export function copyDirRecursive(
 export interface IncrementalOptions extends CopyOptions {
   /** Delete files in `dst` that no longer exist in `src`. Default true. */
   deleteExtraneous?: boolean;
+  /** Refuse to interpret a missing or unreadable source as an empty tree. */
+  requireSource?: boolean;
+  /** Called on replacement or removal of an existing file only. */
+  beforeChange?: (file: string, rel: string) => void;
 }
 
 export interface IncrementalResult {
@@ -212,6 +216,7 @@ export function syncDirIncremental(
   rejectLink(dstDir, "target");
 
   if (!fs.existsSync(srcDir)) {
+    if (options.requireSource) throw new Error("Cannot mirror a missing source directory");
     // Source gone means the user deleted it; mirror that so the repo stays
     // an accurate reflection of the machine rather than growing forever.
     if (fs.existsSync(dstDir)) fs.rmSync(dstDir, { recursive: true, force: true });
@@ -228,7 +233,8 @@ export function syncDirIncremental(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(srcAbs, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (options.requireSource) throw err;
       return;
     }
     for (const entry of entries) {
@@ -265,7 +271,18 @@ export function syncDirIncremental(
         // Missing destination — copy.
       }
       if (needCopy) {
-        if (!attempt(options, dstFile, () => fs.copyFileSync(srcPath, dstFile))) continue;
+        if (
+          !attempt(options, dstFile, () => {
+            if (!options.beforeChange) {
+              fs.copyFileSync(srcPath, dstFile);
+              return;
+            }
+            if (fs.existsSync(dstFile))
+              options.beforeChange(dstFile, rel ? path.join(rel, entry.name) : entry.name);
+            replaceFileAtomically(srcPath, dstFile, { preserveMissing: true });
+          })
+        )
+          continue;
         try {
           const stamp = new Date(srcSeconds * 1000);
           fs.utimesSync(dstFile, stamp, stamp);
@@ -294,7 +311,12 @@ export function syncDirIncremental(
       if (entry.isDirectory()) {
         if (skip(childRel, entry.name, true)) continue;
         if (!fs.existsSync(srcChild)) {
-          if (
+          // A missing ancestor is not permission to erase excluded children.
+          if (options.exclude || options.beforeChange || excludeFiles.size || excludeDirs.size) {
+            walkDestination(childRel);
+            if (fs.readdirSync(dstChild).length === 0)
+              attempt(options, dstChild, () => fs.rmdirSync(dstChild));
+          } else if (
             attempt(options, dstChild, () => fs.rmSync(dstChild, { recursive: true, force: true }))
           )
             deleted++;
@@ -305,12 +327,20 @@ export function syncDirIncremental(
       }
       if (skip(childRel, entry.name, false)) continue;
       if (!fs.existsSync(srcChild)) {
-        if (attempt(options, dstChild, () => fs.unlinkSync(dstChild))) deleted++;
+        if (
+          attempt(options, dstChild, () => {
+            options.beforeChange?.(dstChild, childRel);
+            fs.unlinkSync(dstChild);
+          })
+        )
+          deleted++;
       }
     }
   };
 
   walkSource("");
+  if (options.requireSource && !fs.existsSync(srcDir))
+    throw new Error("Source disappeared during sync");
   if (deleteExtraneous) walkDestination("");
   return { copied, deleted };
 }

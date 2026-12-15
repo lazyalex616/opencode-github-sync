@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Add independent `items.mcp` and `items.skills` audiences, literal names, nested groups and read-only `scope --machine` previews. Preserve JSONC comments, local-only copies, locks and disabled servers on membership changes.
+- Add an optional source-built Go scheduler and a versioned Node worker. Coalesce saves, skip idle worker launches, retry failed checks and reconcile missed events. The Node timer remains the default.
+- Record bounded, local cycle timings and Git call counts. Skip redundant network work when all three branch tips agree and there are no staged changes.
+- Add read-only `assess`, explicit compatibility settings and handover checks. Protect machine-local state, generated dependencies and edits made during a sync. Require an independent checkout when changing repository identity.
 - Scope skills, selected OpenCode keys, manifest patterns and extra paths to machine aliases or groups.
 - Reconcile skill deletions against the last completed sync, even when the last skill disappears. Retire unchanged copies into recovery and preserve local edits.
 

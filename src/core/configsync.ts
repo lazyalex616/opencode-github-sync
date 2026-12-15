@@ -1,21 +1,36 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { gitBlobId } from "./compare.js";
+import { rejectLink } from "./fsx.js";
 import { git } from "./git.js";
-import { type Rules, effectiveRules, listIncluded } from "./manifest.js";
+import { parseJsonc } from "./jsonc.js";
+import { type Rules, effectiveRules, isIncluded, listIncluded } from "./manifest.js";
 import {
   effectiveTextFromRepo,
   loadOverrides,
   repoTextFromEffective,
   sameConfigData,
+  withData,
 } from "./overrides.js";
 import type { Roots } from "./paths.js";
 import { saveToRecovery } from "./recovery.js";
+import { appliedProjection } from "./repo.js";
 import { type Reporter, silentReporter } from "./reporter.js";
-import { projectKeys, restrictions } from "./scopes.js";
+import {
+  type Restrictions,
+  previousRestrictions,
+  projectKeys,
+  projectLocalKeys,
+  restrictions,
+  valueAt,
+} from "./scopes.js";
 import { POLICY_FILE, type Settings } from "./settings.js";
+import { skillTree, unchangedSkill } from "./skill-tree.js";
 import { cliJsonForRepo } from "./stage.js";
+import { mergeStructured } from "./structured.js";
 
 /**
  * Move the listed config files between `~/.config/opencode` and the working
@@ -47,6 +62,8 @@ export interface ConfigSyncContext {
   repoRoot: string;
   settings: Settings;
   reporter?: Reporter;
+  sending?: Restrictions;
+  dryRun?: boolean;
 }
 
 /** Blob id of each live file as this run read it; `null` = it was absent. */
@@ -73,23 +90,33 @@ export interface ConfigSyncResult {
 }
 
 interface Forms {
-  keys: Map<string, string[][]>;
+  scope: Restrictions;
   overrides: Record<string, any>;
   head: (rel: string) => string | undefined;
 }
 
 function rulesFor(ctx: ConfigSyncContext): Rules {
-  return effectiveRules(ctx.repoRoot, ctx.settings);
+  return effectiveRules(ctx.repoRoot, ctx.settings, ctx.sending);
 }
 
 function skipDirs(ctx: ConfigSyncContext): string[] {
   return ctx.settings.guard?.skipDirs ?? [];
 }
 
-function read(file: string): Buffer | null {
+function read(root: string, rel: string): Buffer | null {
+  const file = path.join(root, rel);
+  if (!path.resolve(file).startsWith(`${path.resolve(root)}${path.sep}`))
+    throw new Error("Invalid relative config path");
+  let dir = root;
+  rejectLink(root, "source");
+  for (const segment of rel.split("/")) {
+    dir = path.join(dir, segment);
+    rejectLink(dir, "source");
+  }
   try {
     return fs.readFileSync(file);
-  } catch {
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
     return null;
   }
 }
@@ -119,11 +146,11 @@ function formsFor(ctx: ConfigSyncContext): Forms {
   const overrides = loadOverrides(ctx.roots.config);
   const cache = new Map<string, string | undefined>();
   return {
-    keys: restrictions(ctx.repoRoot, ctx.settings).keys,
+    scope: ctx.sending ?? restrictions(ctx.repoRoot, ctx.settings),
     overrides,
     head: (rel) => {
       if (!cache.has(rel)) {
-        const shown = git(["show", `HEAD:${rel}`], { cwd: ctx.repoRoot });
+        const shown = git(["show", `HEAD:${rel}`], { cwd: ctx.repoRoot, raw: true });
         cache.set(rel, shown.ok ? shown.stdout : undefined);
       }
       return cache.get(rel);
@@ -137,22 +164,26 @@ function hasOverrides(forms: Forms): boolean {
 
 /** The shared form of a live file. */
 function sharedForm(rel: string, local: Buffer, forms: Forms, current: Buffer | null): Buffer {
-  const keys = forms.keys.get(rel);
+  const keys = forms.scope.keys.get(rel);
   if (keys) {
-    const previous = current?.toString("utf8") ?? forms.head(rel);
+    // A normal pull may have put a stashed local edit back into the checkout
+    // after a policy narrowed. Only the committed value is a shared baseline.
+    const previous = forms.head(rel) ?? current?.toString("utf8");
     const text =
       repoTextFromEffective(local.toString("utf8"), forms.overrides, previous) ??
       local.toString("utf8");
-    return Buffer.from(projectKeys(text, keys, previous));
+    const projected = projectKeys(text, keys, previous);
+    // An excluded peer must not reformat the hidden registration, lose its
+    // comments or upload private annotations inside its own replacement.
+    if (previous && keys.some((key) => valueAt(parseJsonc(previous), key) !== undefined)) {
+      return Buffer.from(withData(previous, parseJsonc(previous), parseJsonc(projected)));
+    }
+    return Buffer.from(projected);
   }
   if (CONFIG_FILES.has(rel) && hasOverrides(forms)) {
-    try {
-      const previous = forms.head(rel) ?? current?.toString("utf8");
-      const text = repoTextFromEffective(local.toString("utf8"), forms.overrides, previous);
-      if (text !== undefined) return Buffer.from(text);
-    } catch {
-      // Unparseable: share it as it is, like 3.x did.
-    }
+    const previous = forms.head(rel) ?? current?.toString("utf8");
+    const text = repoTextFromEffective(local.toString("utf8"), forms.overrides, previous);
+    if (text !== undefined) return Buffer.from(text);
   }
   if (rel === "cli.json") {
     const text = cliJsonForRepo(local.toString("utf8"));
@@ -163,18 +194,9 @@ function sharedForm(rel: string, local: Buffer, forms: Forms, current: Buffer | 
 
 /** The live form of a shared file. */
 function liveForm(rel: string, shared: Buffer, forms: Forms): Buffer {
-  const keys = forms.keys.get(rel);
-  if (keys) {
-    const text = shared.toString("utf8");
-    return Buffer.from(projectKeys(effectiveTextFromRepo(text, forms.overrides) ?? text, keys));
-  }
   if (CONFIG_FILES.has(rel) && hasOverrides(forms)) {
-    try {
-      const text = effectiveTextFromRepo(shared.toString("utf8"), forms.overrides);
-      if (text !== undefined) return Buffer.from(text);
-    } catch {
-      // Unparseable shared config: write it as it is.
-    }
+    const text = effectiveTextFromRepo(shared.toString("utf8"), forms.overrides);
+    if (text !== undefined) return Buffer.from(text);
   }
   return shared;
 }
@@ -184,26 +206,36 @@ function inSync(rel: string, local: Buffer | null, shared: Buffer | null, forms:
   if (local === null || shared === null) return local === shared;
   const mine = sharedForm(rel, local, forms, shared);
   if (blob(mine) === blob(shared)) return true;
-  if (forms.keys.has(rel) || (CONFIG_FILES.has(rel) && hasOverrides(forms)) || rel === "cli.json") {
+  if (
+    forms.scope.keys.has(rel) ||
+    (CONFIG_FILES.has(rel) && hasOverrides(forms)) ||
+    rel === "cli.json"
+  ) {
     return sameConfigData(mine.toString("utf8"), shared.toString("utf8"));
   }
   return false;
 }
 
-function writeFile(file: string, content: Buffer, atomic: boolean): void {
+function writeFile(file: string, content: Buffer, atomic: boolean, expected?: Buffer | null): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   if (!atomic) {
     fs.writeFileSync(file, content);
     return;
   }
   // OpenCode may be reading the file right now: write aside, then swap.
-  const tmp = `${file}.opencode-sync-${process.pid}.tmp`;
-  fs.writeFileSync(tmp, content);
+  const tmp = `${file}.opencode-sync-${randomUUID()}.tmp`;
+  fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
   try {
+    rejectLink(file, "target");
+    if (
+      expected !== undefined &&
+      (expected === null ? fs.existsSync(file) : !fs.readFileSync(file).equals(expected))
+    )
+      throw new Error("Config changed during atomic replacement");
     fs.renameSync(tmp, file);
-  } catch {
+  } catch (err) {
     fs.rmSync(tmp, { force: true });
-    fs.writeFileSync(file, content);
+    throw err;
   }
 }
 
@@ -252,11 +284,42 @@ export function configStageIn(
   const local = listIncluded(ctx.roots.config, rules, skipDirs(ctx));
   const localSet = new Set(local);
   for (const rel of local) {
-    const buf = read(path.join(ctx.roots.config, rel));
-    if (buf === null) continue;
+    let buf = read(ctx.roots.config, rel);
+    if (buf === null) throw new Error(`Config disappeared during scan: ${rel}`);
+    if (rel === "cli.json" && ctx.settings.compatibility?.v2Only && mode !== "mirror") {
+      const prior = forms.head(rel);
+      if (prior) {
+        const data = parseJsonc(buf.toString("utf8"));
+        const dropped = Object.keys(parseJsonc(prior)).filter((k) => !Object.hasOwn(data, k));
+        if (dropped.length > 1) {
+          const restored = Buffer.from(
+            projectKeys(
+              buf.toString("utf8"),
+              dropped.map((k) => [k]),
+              prior,
+            ),
+          );
+          if (!ctx.dryRun) {
+            const file = path.join(ctx.roots.config, rel);
+            const saved = saveToRecovery(
+              ctx.roots,
+              "cli-regression",
+              [{ source: file, rel }],
+              new Date(),
+              ctx.settings.compatibility.recovery,
+            );
+            if (!saved || !read(ctx.roots.config, rel)?.equals(buf))
+              throw new Error("cli.json changed during repair");
+            writeFile(file, restored, true, buf);
+          }
+          buf = restored;
+          reporter.warn(`Protected ${dropped.length} missing top-level settings in cli.json`);
+        }
+      }
+    }
     baseline.set(rel, blob(buf));
     const target = path.join(ctx.repoRoot, rel);
-    const current = read(target);
+    const current = read(ctx.repoRoot, rel);
     if (inSync(rel, buf, current, forms)) continue;
     writeFile(target, sharedForm(rel, buf, forms, current), false);
     result.written.push(rel);
@@ -265,8 +328,9 @@ export function configStageIn(
   let marked: Set<string> | undefined;
   for (const rel of listIncluded(ctx.repoRoot, rules, skipDirs(ctx))) {
     if (localSet.has(rel)) continue;
+    if (read(ctx.roots.config, rel) !== null) throw new Error(`Config changed during scan: ${rel}`);
     baseline.set(rel, null);
-    if (forms.keys.has(rel)) {
+    if (forms.scope.keys.has(rel)) {
       // A missing local file cannot delete another group's settings.
       result.kept.push(rel);
       continue;
@@ -317,7 +381,8 @@ export function configStageOut(ctx: ConfigSyncContext, options: StageOutOptions)
   if (mode === "lagging") {
     if (!options.mark) return { written: [], deleted: [], kept: [] };
     const diff = git(["diff", "--name-only", "-z", options.mark, "HEAD"], { cwd: ctx.repoRoot });
-    const changed = new Set(diff.ok ? diff.stdout.split("\0").filter(Boolean) : []);
+    if (!diff.ok) throw new Error("Cannot compare with last applied commit");
+    const changed = new Set(diff.stdout.split("\0").filter(Boolean));
     if (!changed.has(POLICY_FILE)) {
       candidates = new Set([...candidates].filter((rel) => changed.has(rel)));
     }
@@ -325,50 +390,162 @@ export function configStageOut(ctx: ConfigSyncContext, options: StageOutOptions)
 
   const plan: { rel: string; content: Buffer | null; local: Buffer | null }[] = [];
   const kept: string[] = [];
+  const retired = new Set<string>();
+  const proof = appliedProjection(ctx.repoRoot, options.mark);
+  const previous = previousRestrictions(ctx.repoRoot, ctx.settings, options.mark);
+  const previousRules =
+    proof && previous
+      ? effectiveRules(
+          ctx.repoRoot,
+          { ...ctx.settings, manifest: proof.manifest },
+          previous,
+          proof.shared,
+        )
+      : undefined;
+  // Config-bundled skills are hidden by manifest rules; explicitly consider
+  // previously managed files for withdrawal, never the rest of the directory.
+  if (previous && proof?.named && previousRules && options.mark && forms.scope.skills.size) {
+    const hashes = skillTree(ctx.repoRoot, options.mark, false);
+    const checked = new Map<string, boolean>();
+    for (const rel of hashes.keys()) {
+      const name = /^skills?\/([^/]+)\//.exec(rel)?.[1];
+      if (
+        !name ||
+        !forms.scope.skills.has(name) ||
+        forms.scope.keepSkills.has(name) ||
+        previous.skills.has(name)
+      )
+        continue;
+      if (!isIncluded(previousRules, rel, proof.skipDirs)) continue;
+      const prefix = rel.split("/").slice(0, 2).join("/");
+      if (!checked.has(prefix))
+        checked.set(prefix, unchangedSkill(ctx.roots.config, prefix, hashes));
+      if (!checked.get(prefix)) continue;
+      const local = read(ctx.roots.config, rel);
+      if (!local || blob(local) !== hashes.get(rel))
+        throw new Error("Bundled skill changed during withdrawal");
+      plan.push({ rel, local, content: null });
+      retired.add(rel);
+    }
+  }
   for (const rel of [...candidates].sort()) {
-    const local = read(path.join(ctx.roots.config, rel));
-    const shared = read(path.join(ctx.repoRoot, rel));
-    const keys = forms.keys.get(rel);
-    const retract =
-      keys && local && projectKeys(local.toString("utf8"), keys) !== local.toString("utf8");
-    if (!retract && inSync(rel, local, shared, forms)) continue;
+    const local = read(ctx.roots.config, rel);
+    const shared = read(ctx.repoRoot, rel);
+    const oldKeys = previous?.keys.get(rel);
+    const scoped = forms.scope.keys.has(rel) || !!oldKeys;
+    if (!scoped && inSync(rel, local, shared, forms)) continue;
+    const bundled = /^skills?\/([^/]+)\//.exec(rel)?.[1];
+    if (bundled && previous?.skills.has(bundled) && local)
+      throw new Error(`Local change conflicts with joining skill: ${bundled}`);
     if (shared === null && mode === "adopt") continue;
 
     let allowed = mode === "force" || mode === "adopt";
+    let mergeBase: string | undefined;
     if (mode === "normal") {
       const seen = options.baseline?.get(rel);
       allowed = options.baseline?.has(rel) ? seen === blob(local) : local === null;
     } else if (mode === "lagging") {
       const before = showAt(ctx.repoRoot, options.mark as string, rel);
-      allowed = inSync(rel, local, before, forms);
+      allowed =
+        previousRules && !isIncluded(previousRules, rel, proof?.skipDirs)
+          ? !local
+          : inSync(
+              rel,
+              local,
+              before,
+              previous
+                ? { ...forms, scope: previous, head: () => before?.toString("utf8") }
+                : forms,
+            );
+      // A sibling may have been edited after Git received a policy-only
+      // change but before write-out. Preserve it while still delivering the
+      // newly visible keys. Otherwise the next push would delete those keys.
+      if (!allowed && scoped && previous && before && local && shared) {
+        mergeBase = projectLocalKeys(
+          rel,
+          liveForm(rel, before, forms).toString("utf8"),
+          local.toString("utf8"),
+          previous,
+        );
+        allowed = true;
+      }
     }
     if (!allowed) {
+      if (scoped && !isDeepStrictEqual(oldKeys, forms.scope.keys.get(rel)))
+        throw new Error(`Config changed during scope transition: ${rel}`);
       kept.push(rel);
       continue;
     }
-    plan.push({ rel, content: shared === null ? null : liveForm(rel, shared, forms), local });
+    let content = shared === null ? null : liveForm(rel, shared, forms);
+    if (scoped) {
+      const prior =
+        options.mark && local
+          ? showAt(ctx.repoRoot, options.mark, rel)?.toString("utf8")
+          : undefined;
+      const mine = local?.toString("utf8");
+      const owned =
+        proof?.named &&
+        proof.config &&
+        previousRules &&
+        isIncluded(previousRules, rel, proof.skipDirs)
+          ? previous
+          : undefined;
+      const incoming = content?.toString("utf8") ?? "{}";
+      if (mine && oldKeys) {
+        for (const key of oldKeys) {
+          if (forms.scope.keys.get(rel)?.some((k) => isDeepStrictEqual(k, key))) continue;
+          const value = valueAt(parseJsonc(mine), key);
+          if (
+            value !== undefined &&
+            !isDeepStrictEqual(value, valueAt(parseJsonc(incoming), key))
+          ) {
+            throw new Error(`Local change conflicts with joining ${rel}: ${JSON.stringify(key)}`);
+          }
+        }
+      }
+      let projected = projectLocalKeys(rel, incoming, mine, forms.scope, owned, prior);
+      if (mergeBase && mine) projected = mergeStructured(rel, mergeBase, mine, projected);
+      if (mine && sameConfigData(mine, projected)) continue;
+      if (
+        mine &&
+        !sameConfigData(mine, projectLocalKeys(rel, mine, mine, forms.scope, owned, prior))
+      )
+        retired.add(rel);
+      content = content || !sameConfigData(projected, "{}") ? Buffer.from(projected) : null;
+    }
+    plan.push({ rel, content, local });
   }
 
   let recovery: string | undefined;
-  if ((mode === "force" || mode === "adopt") && plan.some((p) => p.local !== null)) {
+  const recoverAll = mode === "force" || mode === "adopt" || ctx.settings.compatibility?.recovery;
+  if ((recoverAll || retired.size) && plan.some((p) => p.local !== null)) {
     recovery = saveToRecovery(
       ctx.roots,
-      options.label ?? mode,
+      options.label ?? (retired.size ? "scope-withdrawal" : mode),
       plan
-        .filter((p) => p.local !== null)
+        .filter((p) => p.local !== null && (recoverAll || retired.has(p.rel)))
         .map((p) => ({ source: path.join(ctx.roots.config, p.rel), rel: p.rel })),
+      new Date(),
+      ctx.settings.compatibility?.recovery,
     );
     if (recovery) reporter.detail(`Saved the replaced config files to ${recovery}`);
   }
 
   const written: string[] = [];
   const deleted: string[] = [];
-  for (const { rel, content } of plan) {
+  for (const { rel, content, local } of plan) {
+    const latest = read(ctx.roots.config, rel);
+    if (local === null ? latest !== null : !latest?.equals(local)) {
+      if (retired.has(rel) || previous?.keys.has(rel))
+        throw new Error(`Config changed during scope projection: ${rel}`);
+      kept.push(rel);
+      continue;
+    }
     if (content === null) {
       removeFile(ctx.roots.config, rel);
       deleted.push(rel);
     } else {
-      writeFile(path.join(ctx.roots.config, rel), content, true);
+      writeFile(path.join(ctx.roots.config, rel), content, true, local);
       written.push(rel);
     }
   }
@@ -385,14 +562,6 @@ export function pendingConfigChanges(ctx: ConfigSyncContext): string[] {
     ...listIncluded(ctx.roots.config, rules, skipDirs(ctx)),
   ]);
   return [...all]
-    .filter(
-      (rel) =>
-        !inSync(
-          rel,
-          read(path.join(ctx.roots.config, rel)),
-          read(path.join(ctx.repoRoot, rel)),
-          forms,
-        ),
-    )
+    .filter((rel) => !inSync(rel, read(ctx.roots.config, rel), read(ctx.repoRoot, rel), forms))
     .sort();
 }

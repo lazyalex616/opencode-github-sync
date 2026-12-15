@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { editProperty } from "./jsonc-edit.js";
 import { deepMerge, parseJsonc } from "./jsonc.js";
 import { OVERRIDES_FILE, overridesPath } from "./settings.js";
 
@@ -62,10 +64,13 @@ export function stripOverrides(
   for (const [key, overrideValue] of Object.entries(overrides)) {
     const previousValue = previous?.[key];
     const isNestedMerge =
-      isPlainObject(overrideValue) && isPlainObject(result[key]) && isPlainObject(previousValue);
+      isPlainObject(overrideValue) &&
+      isPlainObject(result[key]) &&
+      (isPlainObject(previousValue) || previousValue === undefined);
 
     if (isNestedMerge) {
       result[key] = stripOverrides(result[key], overrideValue, previousValue);
+      if (previousValue === undefined && !Object.keys(result[key]).length) delete result[key];
       continue;
     }
 
@@ -95,6 +100,30 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+// Apply the data delta, not a whole-document serialization. Keep unaffected
+// comments, ordering, line endings and trailing commas in shared and live JSONC.
+export function withData(
+  input: string,
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+): string {
+  let text = input;
+  function patch(a: Record<string, unknown>, b: Record<string, unknown>, prefix: string[]) {
+    for (const name of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      const old = Object.hasOwn(a, name) ? a[name] : undefined;
+      const next = Object.hasOwn(b, name) ? b[name] : undefined;
+      if (isDeepStrictEqual(old, next)) continue;
+      const key = [...prefix, name];
+      if (isPlainObject(old) && isPlainObject(next)) patch(old, next, key);
+      else text = editProperty(text, key, next);
+    }
+  }
+  patch(before, after, []);
+  if (!isDeepStrictEqual(parseJsonc(text), after))
+    throw new Error("Could not safely apply local overrides");
+  return text;
+}
+
 /**
  * The committed form of an effective config text: override-owned keys put
  * back to the repository's values (`previousText`), or removed when the
@@ -109,7 +138,7 @@ export function repoTextFromEffective(
   if (Object.keys(overrides).length === 0) return undefined;
   const effective = parseJsonc<Record<string, any>>(effectiveText);
   const previous = previousText ? parseJsonc<Record<string, any>>(previousText) : undefined;
-  return `${JSON.stringify(stripOverrides(effective, overrides, previous), null, 2)}\n`;
+  return withData(effectiveText, effective, stripOverrides(effective, overrides, previous));
 }
 
 /** The effective form of a committed config text: overrides merged in. */
@@ -119,7 +148,7 @@ export function effectiveTextFromRepo(
 ): string | undefined {
   if (Object.keys(overrides).length === 0) return undefined;
   const base = parseJsonc<Record<string, any>>(repoText);
-  return `${JSON.stringify(deepMerge(base ?? {}, overrides), null, 2)}\n`;
+  return withData(repoText, base, deepMerge(base, overrides));
 }
 
 /** True when two config texts hold the same data, ignoring layout and key order. */

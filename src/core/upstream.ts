@@ -1,11 +1,12 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { childEnv } from "./env.js";
-import { writeIfDiffers } from "./fsx.js";
+import { rejectLink, writeIfDiffers } from "./fsx.js";
 import type { Roots } from "./paths.js";
 import { recoveryRoot } from "./recovery.js";
-import { restrictions } from "./scopes.js";
+import { type Restrictions, restrictions } from "./scopes.js";
 import type { Settings } from "./settings.js";
 
 /**
@@ -63,6 +64,46 @@ export interface UpstreamRecord {
   entry?: { source?: string; sourceUrl: string; ref?: string; skillPath?: string };
 }
 
+/** Pure conversion plan for one-file registries. No CLI call, file write or
+ * automatic import, even if the source lists an installed skill. */
+export function planRegistryMigration(
+  input: { skills: Record<string, UpstreamRecord> },
+  scope: Restrictions,
+) {
+  const records = new Map<string, UpstreamRecord>();
+  for (const [name, rec] of Object.entries(input.skills)) {
+    if (
+      !NAME_RE.test(name) ||
+      ["constructor", "__proto__", "prototype"].includes(name) ||
+      !rec ||
+      !["installed", "removed"].includes(rec.state) ||
+      !Number.isFinite(Date.parse(rec.at)) ||
+      typeof rec.by !== "string"
+    )
+      throw new Error("Unclassified upstream record");
+    if (scope.skills.has(name) || isLocalOwned(rec.entry)) continue;
+    if (rec.state === "installed" && !isUpstreamEntry(rec.entry))
+      throw new Error("Missing upstream source");
+    const entry = rec.entry;
+    records.set(`${UPSTREAM_DIR}/${name}.json`, {
+      state: rec.state,
+      by: rec.by,
+      at: rec.at,
+      ...(entry
+        ? {
+            entry: {
+              sourceUrl: entry.sourceUrl,
+              source: entry.source,
+              skillPath: entry.skillPath,
+              ref: entry.ref,
+            },
+          }
+        : {}),
+    });
+  }
+  return records;
+}
+
 export function isLocalOwned(entry: SkillEntry | undefined): boolean {
   return Boolean(
     entry && (entry.localOwned || entry.sourceType === "local" || entry.source === "local"),
@@ -108,16 +149,19 @@ export function localLockPath(roots: Roots): string {
 
 export function readRecords(repoRoot: string): Record<string, UpstreamRecord> {
   const dir = path.join(repoRoot, UPSTREAM_DIR);
-  const out: Record<string, UpstreamRecord> = {};
+  rejectLink(dir, "source");
+  const out: Record<string, UpstreamRecord> = Object.create(null);
   let names: string[] = [];
   try {
     names = fs.readdirSync(dir);
-  } catch {
+  } catch (err: any) {
+    if (err.code !== "ENOENT") throw err;
     return out;
   }
   for (const file of names) {
     if (!file.endsWith(".json")) continue;
     const name = file.slice(0, -5);
+    rejectLink(path.join(dir, file), "source");
     const rec = readJson<UpstreamRecord>(path.join(dir, file));
     if (NAME_RE.test(name) && rec && (rec.state === "installed" || rec.state === "removed")) {
       out[name] = rec;
@@ -173,15 +217,15 @@ function runSkillsCli(args: string[]): CliResult {
       ? path.join(process.env.APPDATA, "npm", "node_modules", "npm", "bin", "npx-cli.js")
       : "",
   ].find((f) => f && fs.existsSync(f));
-  const [cmd, base] = npxCli
-    ? [process.execPath, [npxCli]]
-    : [process.platform === "win32" ? "npx.cmd" : "npx", [] as string[]];
+  if (!npxCli && process.platform === "win32")
+    return { ok: false, error: "Cannot locate the installed npm CLI" };
+  const [cmd, base] = npxCli ? [process.execPath, [npxCli]] : ["npx", [] as string[]];
   const res = spawnSync(cmd, [...base, "-y", "skills", ...args], {
     encoding: "utf8",
     windowsHide: true,
     timeout: 180_000,
     env: childEnv(),
-    shell: !npxCli && process.platform === "win32",
+    shell: false,
   });
   if (res.status === 0) return { ok: true };
   const text = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
@@ -217,8 +261,33 @@ export const defaultUpstreamDeps: UpstreamDeps = {
 
 interface Snapshot {
   present?: string[];
+  managed?: Record<string, string>;
   lastUpdateAt?: string;
   failures?: Record<string, { at: string; error: string }>;
+}
+
+// Only installations made by this client carry a withdrawal proof. Include
+// local additions and lock changes; do not follow links or guess ownership.
+function installDigest(dir: string, entry?: SkillEntry): string | undefined {
+  if (!isUpstreamEntry(entry)) return;
+  const hash = createHash("sha256").update(JSON.stringify(entry));
+  const walk = (folder: string) => {
+    rejectLink(folder, "source");
+    for (const name of fs.readdirSync(folder).sort()) {
+      const file = path.join(folder, name);
+      const stat = fs.lstatSync(file);
+      hash.update(JSON.stringify([path.relative(dir, file), stat.size]));
+      if (stat.isFile()) hash.update(fs.readFileSync(file));
+      else if (stat.isDirectory()) walk(file);
+      else throw new Error("Unverifiable skill tree");
+    }
+  };
+  try {
+    walk(dir);
+    return hash.digest("hex");
+  } catch {
+    return;
+  }
 }
 
 export interface ReconcileSummary {
@@ -242,6 +311,7 @@ export function reconcileUpstream(options: {
   alias: string;
   now?: number;
   deps?: UpstreamDeps;
+  scope?: Restrictions;
 }): ReconcileSummary {
   const { roots, repoRoot, settings, alias } = options;
   const now = options.now ?? Date.now();
@@ -253,7 +323,7 @@ export function reconcileUpstream(options: {
     failed: [],
     updated: false,
   };
-  if (!settings.upstreamSkills?.enabled) return summary;
+  if (!settings.includeSkills || !settings.upstreamSkills?.enabled) return summary;
   try {
     const iso = new Date(now).toISOString();
     const snapshotFile = path.join(roots.data, UPSTREAM_SNAPSHOT);
@@ -261,10 +331,50 @@ export function reconcileUpstream(options: {
     const firstRun = !Array.isArray(snapshot.present);
     const known = new Set(snapshot.present ?? []);
     const failures = snapshot.failures ?? {};
+    const managed: Record<string, string | undefined> = Object.assign(
+      Object.create(null),
+      snapshot.managed ?? {},
+    );
     const records = readRecords(repoRoot);
     const taken = takenOver(roots, repoRoot);
-    for (const name of restrictions(repoRoot, settings).skills) taken.add(name);
+    const scope = options.scope ?? restrictions(repoRoot, settings, alias);
+    for (const name of scope.skills) taken.add(name);
+    rejectLink(roots.agents, "source");
+    rejectLink(localLockPath(roots), "source");
+    if (
+      known.size &&
+      (!fs.existsSync(roots.agents) || !readJson<Lock>(localLockPath(roots))?.skills)
+    )
+      throw new Error("Missing upstream skill source or lock");
     let lock = readJson<Lock>(localLockPath(roots)) ?? {};
+    for (const name of Object.keys(managed)) {
+      if (!NAME_RE.test(name)) throw new Error("Invalid upstream checkpoint");
+      const dir = path.join(roots.agents, name);
+      if (
+        !fs.existsSync(dir) ||
+        !isUpstreamEntry(lock.skills?.[name]) ||
+        scope.keepSkills.has(name)
+      ) {
+        delete managed[name];
+        continue;
+      }
+      if (managed[name] !== installDigest(dir, lock.skills?.[name])) {
+        taken.add(name);
+        continue;
+      }
+      if (!scope.skills.has(name)) continue;
+      const dest = path.join(
+        recoveryRoot(roots),
+        `${iso.replace(/[:.]/g, "-")}-upstream-scope`,
+        name,
+      );
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.renameSync(dir, dest);
+      if (lock.skills) delete lock.skills[name];
+      writeIfDiffers(localLockPath(roots), `${JSON.stringify(lock, null, 2)}\n`);
+      delete managed[name];
+      summary.removed.push(name);
+    }
     const present = (): Set<string> =>
       new Set(
         Object.keys(lock.skills ?? {}).filter(
@@ -310,7 +420,7 @@ export function reconcileUpstream(options: {
       }
     }
     for (const name of known) {
-      if (here.has(name) || taken.has(name)) continue;
+      if (!NAME_RE.test(name) || here.has(name) || taken.has(name)) continue;
       if (records[name]?.state === "installed") record(name, "removed", iso);
     }
 
@@ -319,6 +429,7 @@ export function reconcileUpstream(options: {
     for (const [name, rec] of Object.entries(records)) {
       if (taken.has(name)) continue;
       const dir = path.join(roots.agents, name);
+      rejectLink(dir, "target");
       if (rec.state === "removed" && here.has(name)) {
         // A newer local install of a skill removed long ago wins.
         if (!known.has(name) && Date.parse(rec.at) < lockTime(lock.skills?.[name])) continue;
@@ -333,12 +444,14 @@ export function reconcileUpstream(options: {
           if (lock.skills) delete lock.skills[name];
           writeIfDiffers(localLockPath(roots), `${JSON.stringify(lock, null, 2)}\n`);
           summary.removed.push(name);
+          delete managed[name];
         } catch (err) {
           summary.failed.push(`${name}: ${(err as Error).message}`);
         }
         continue;
       }
       if (rec.state === "installed" && !fs.existsSync(dir) && rec.entry?.sourceUrl) {
+        if (!isUpstreamEntry(rec.entry)) throw new Error("Invalid upstream source");
         const last = Date.parse(failures[name]?.at ?? "");
         if (Number.isFinite(last) && now - last < INSTALL_RETRY_MS) continue;
         if (installs >= MAX_INSTALLS_PER_RUN) continue;
@@ -352,6 +465,8 @@ export function reconcileUpstream(options: {
           summary.failed.push(`${name}: ${failures[name].error}`);
         }
         lock = readJson<Lock>(localLockPath(roots)) ?? {};
+        if (summary.installed.includes(name))
+          managed[name] = installDigest(dir, lock.skills?.[name]);
       }
     }
 
@@ -359,19 +474,27 @@ export function reconcileUpstream(options: {
     here = present();
     let lastUpdateAt = snapshot.lastUpdateAt;
     const everyMs = Math.max(1, settings.upstreamSkills.updateHours ?? 24) * 3600_000;
-    if (here.size > 0 && (!lastUpdateAt || now - Date.parse(lastUpdateAt) >= everyMs)) {
-      const result = deps.update([...here].sort());
+    const updatable = [...here]
+      .filter((n) => !lock.skills?.[n]?.ref && !records[n]?.entry?.ref)
+      .sort();
+    if (updatable.length > 0 && (!lastUpdateAt || now - Date.parse(lastUpdateAt) >= everyMs)) {
+      const result = deps.update(updatable);
       lastUpdateAt = iso;
       summary.updated = result.ok;
       if (!result.ok) summary.failed.push(`update: ${result.error ?? "failed"}`);
       lock = readJson<Lock>(localLockPath(roots)) ?? {};
+      if (result.ok)
+        for (const name of updatable) {
+          if (managed[name])
+            managed[name] = installDigest(path.join(roots.agents, name), lock.skills?.[name]);
+        }
       here = present();
     }
 
     fs.mkdirSync(roots.data, { recursive: true });
     writeIfDiffers(
       snapshotFile,
-      `${JSON.stringify({ present: [...here].sort(), lastUpdateAt, failures }, null, 2)}\n`,
+      `${JSON.stringify({ present: [...here].sort(), lastUpdateAt, failures, managed }, null, 2)}\n`,
     );
   } catch (err) {
     summary.failed.push((err as Error).message);

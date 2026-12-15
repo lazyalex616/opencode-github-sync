@@ -13,6 +13,7 @@ import {
   settingsPath,
 } from "../src/core/settings.js";
 import { pull, push, status } from "../src/core/sync.js";
+import { measureCycle } from "../src/core/timings.js";
 
 /**
  * End-to-end coverage against a real git remote.
@@ -249,10 +250,20 @@ describe("push and pull", () => {
     write(path.join(a.config, "opencode.jsonc"), "{}\n");
 
     await push({ settings: settings(), roots: getRoots() });
-    const again = await push({ settings: settings(), roots: getRoots() });
+    const records: string[] = [];
+    const again = await measureCycle(
+      (line) => records.push(line),
+      () => push({ settings: settings(), roots: getRoots() }),
+    );
 
     expect(again.changed).toBe(false);
     expect(again.message).toMatch(/up to date/i);
+    const cycle = JSON.parse(records[0]?.slice(6) ?? "{}");
+    expect(cycle.outcome).toBe("unchanged");
+    expect(cycle.git["ls-remote"].calls).toBe(1);
+    expect(cycle.git.fetch).toBeUndefined();
+    expect(cycle.git.push).toBeUndefined();
+    expect(records.join("")).not.toContain(sandbox);
   });
 
   it("propagates a deletion", async () => {
@@ -693,6 +704,56 @@ describe("status", () => {
 });
 
 describe("OpenCode 2 machine files", () => {
+  it("isolates runtime files in either direction including removed ancestors and force", async () => {
+    const a = makeMachine("a");
+    const b = makeMachine("b");
+    const local = [
+      "prompt-media/test.png",
+      "sync-trash/entry/data",
+      ".skill-upstream-snapshot.json",
+      ".autosync-state.json",
+      ".gemini-cli-check.json",
+      ".terminal-font-check.json",
+      "startup-sync-toast.json",
+      "latest/tui/tabs.json",
+      "misc/locks/session.lock",
+      "misc/pty/record",
+      "gemini-api-download/pending",
+    ];
+    useMachine(a);
+    write(path.join(a.config, "opencode.jsonc"), "{}\n");
+    for (const rel of local) write(path.join(a.state, rel), "machine-a");
+    write(path.join(a.state, "model.json"), "{}\n");
+    write(path.join(a.agents, "example", "SKILL.md"), "text\n");
+    write(path.join(a.agents, "example", "scratch", "pyvenv.cfg"), "marker\n");
+    write(path.join(a.agents, "example", "scratch", "payload"), "generated\n");
+    write(path.join(a.state, "kv.json"), "old-ui");
+    write(path.join(a.config, "tui.json"), "old-ui");
+    await push({ settings: settings() });
+    expect(tracked(a)).toContain("_state/kv.json");
+    expect(tracked(a)).not.toContain("scratch/");
+    for (const rel of local) expect(tracked(a)).not.toContain(`_state/${rel}`);
+    // A pre-upgrade peer still has a tracked media entry.
+    write(path.join(repo(a), "_state/prompt-media/test.png"), "old upload");
+    execFileSync("git", ["add", "-f", "_state/prompt-media/test.png"], { cwd: repo(a) });
+    execFileSync("git", ["commit", "-qm", "old files"], { cwd: repo(a) });
+    execFileSync("git", ["push", "-q", "origin", "main"], { cwd: repo(a) });
+    useMachine(b);
+    for (const rel of [...local, "kv.json"]) write(path.join(b.state, rel), "machine-b");
+    write(path.join(b.config, "tui.json"), "machine-b");
+    write(path.join(b.agents, "example", "cache", "pyvenv.cfg"), "machine-b");
+    const options = { settings: settings({ compatibility: { v2Only: true } }) };
+    for (const force of [false, true]) {
+      await pull({ ...options, force });
+      for (const rel of [...local, "kv.json"])
+        expect(read(path.join(b.state, rel))).toBe("machine-b");
+      expect(read(path.join(b.config, "tui.json"))).toBe("machine-b");
+      expect(read(path.join(b.agents, "example", "cache", "pyvenv.cfg"))).toBe("machine-b");
+      await push({ ...options, force });
+      for (const rel of local) expect(tracked(b)).not.toContain(`_state/${rel}`);
+      expect(read(path.join(repo(b), "_state/kv.json"))).toBe("old-ui");
+    }
+  }, 45000);
   it("never commits the service record, locks or per-machine histories", async () => {
     const a = makeMachine("a");
     useMachine(a);

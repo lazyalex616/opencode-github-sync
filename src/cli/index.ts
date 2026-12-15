@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { assessLayout } from "../core/assess.js";
 import {
   appendLog,
   backoffRemainingMs,
@@ -20,6 +21,7 @@ import {
 import { ensureMigrated } from "../core/migrate.js";
 import { getDatabasePath, getRoots, repoDir, toolRoot } from "../core/paths.js";
 import { repairSessions } from "../core/repair.js";
+import { restrictions } from "../core/scopes.js";
 import { listSessions } from "../core/sessions.js";
 import {
   OVERRIDES_TEMPLATE,
@@ -38,6 +40,7 @@ import {
 } from "../core/setup.js";
 import { sqliteAvailable } from "../core/sqlite.js";
 import { SyncError, formatBytes, pull, push, status } from "../core/sync.js";
+import { workerStdin } from "../core/worker.js";
 import {
   applyLocalSettings,
   autosyncDeps,
@@ -496,6 +499,7 @@ async function runAutosyncCommand(args: Args): Promise<void> {
     case "install": {
       banner(t("asTitle"));
       const settings = loadSettings(roots.config);
+      if (settings.autosync.scheduler === "native") throw new Error(t("nativeOwner"));
       const result = realScheduler.install(roots, settings);
       if (!result.ok) {
         fail(t("autoInstallFailed", { error: result.detail.join("; ") }));
@@ -570,20 +574,22 @@ async function runAutosyncCommand(args: Args): Promise<void> {
       banner(t("asTitle"));
       const s = loadSettings(roots.config);
       const state = readState(roots);
-      const sched = realScheduler.status();
+      const sched = s.autosync.scheduler === "native" ? undefined : realScheduler.status();
       keyValue(
         t("asEnabled"),
         s.autosync.enabled ? paint(t("on"), style.green) : paint(t("off"), style.muted),
         20,
       );
-      keyValue(t("asInterval"), t("intervalMinutes", { n: s.autosync.intervalMinutes }), 20);
-      keyValue(
-        t("asScheduler"),
-        sched.installed
-          ? `${t("diagRegistered", { kind: sched.kind })}${sched.nextRun ? ` · ${sched.nextRun}` : ""}`
-          : t("diagNotRegistered"),
-        20,
-      );
+      if (sched) {
+        keyValue(t("asInterval"), t("intervalMinutes", { n: s.autosync.intervalMinutes }), 20);
+        keyValue(
+          t("asScheduler"),
+          sched.installed
+            ? `${t("diagRegistered", { kind: sched.kind })}${sched.nextRun ? ` · ${sched.nextRun}` : ""}`
+            : t("diagNotRegistered"),
+          20,
+        );
+      } else keyValue(t("asScheduler"), t("nativeStatus"), 20);
       if (s.autosync.pausedUntil > Date.now())
         keyValue(t("asPaused"), formatTime(s.autosync.pausedUntil), 20);
       keyValue(t("asLastRun"), ago(state.lastRunAt), 20);
@@ -651,6 +657,8 @@ function runHelp(): void {
   heading(t("helpLocal"));
   command("overrides", t("helpOverrides"));
   command("manifest [list|add|exclude|local-add|local-exclude] <path>", t("helpManifest"));
+  command("scope [--machine <alias>]", t("helpScope"));
+  command("assess", t("helpAssess"));
   command("config", t("helpConfig"));
 
   heading(t("helpFlags"));
@@ -679,6 +687,40 @@ function command(name: string, description: string): void {
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const roots = getRoots();
+  if (args.command === "assess") {
+    if (args.positional.length || args.flags.size || args.values.size)
+      throw new Error("Usage: opencode-sync assess");
+    try {
+      console.log(JSON.stringify(assessLayout(roots), null, 2));
+    } catch {
+      throw new Error("Unable to complete read-only layout assessment");
+    }
+    return;
+  }
+  if (args.command === "worker") {
+    if (process.argv.length !== 3)
+      throw new Error("The worker only accepts a protocol request on stdin");
+    await workerStdin(roots, (settings) => {
+      applyLocalSettings(settings);
+      return { ...autosyncDeps(roots), loadSettings: () => loadSettings(roots.config) };
+    });
+    return;
+  }
+  if (args.command === "scope") {
+    if (
+      args.flags.size ||
+      args.positional.length ||
+      [...args.values.keys()].some((k) => k !== "machine")
+    )
+      throw new Error("Usage: opencode-sync scope [--machine <alias>]");
+    const view = restrictions(
+      repoDir(roots),
+      loadSettings(roots.config),
+      args.values.get("machine"),
+    );
+    console.log(JSON.stringify({ machine: view.machine, items: view.decisions }, null, 2));
+    return;
+  }
   try {
     const migrated = ensureMigrated(roots);
     if (migrated?.movedRepository) {

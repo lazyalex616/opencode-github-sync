@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { childEnv } from "./env.js";
 import { ensureFile } from "./fsx.js";
+import { checkLayout } from "./layout.js";
 import { type Roots, getRoots } from "./paths.js";
 import type { Reporter } from "./reporter.js";
 import {
@@ -145,8 +146,9 @@ export interface SetupResult {
 
 /** Create (or adopt) a repository and write the local settings files. */
 export function initSync(options: SetupOptions): SetupResult {
-  assertGhReady();
   const roots = options.roots ?? getRoots();
+  checkLayout(roots);
+  assertGhReady();
   const owner = currentGitHubUser();
   const target = parseRepoTarget(options.repo, owner);
 
@@ -163,8 +165,9 @@ export function initSync(options: SetupOptions): SetupResult {
 
 /** Point this machine at an existing sync repository. */
 export function linkSync(options: SetupOptions): SetupResult {
-  assertGhReady();
   const roots = options.roots ?? getRoots();
+  checkLayout(roots);
+  assertGhReady();
   const owner = currentGitHubUser();
   const target = parseRepoTarget(options.repo, owner);
 
@@ -274,6 +277,7 @@ export function githubTargetFromUrl(url: string): RepoTarget | undefined {
  */
 export function linkByUrl(options: SetupOptions & { url: string }): SetupResult {
   const roots = options.roots ?? getRoots();
+  checkLayout(roots);
   const url = options.url.trim();
   const github = githubTargetFromUrl(url);
   const isPrivate = github && ghAvailable() ? repoIsPrivate(github) : false;

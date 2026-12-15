@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { git } from "./git.js";
 import type { ChangedFile } from "./reporter.js";
 import type { GuardSettings } from "./settings.js";
 
@@ -15,35 +16,75 @@ import type { GuardSettings } from "./settings.js";
  */
 
 export interface GuardReport {
+  installBytes?: number;
   addedFiles: number;
   totalBytes: number;
   largest?: { path: string; bytes: number };
   /** Files above the single-file limit, largest first. */
   oversized: { path: string; bytes: number }[];
   /** Human-readable reasons; empty when the push is within limits. */
-  reasons: ("files" | "bytes" | "file")[];
+  reasons: ("files" | "bytes" | "file" | "install")[];
+}
+
+export const MAX_INSTALL_BYTES = 100 * 1024 * 1024;
+
+/** A pre-existing record or a hand-written directory confers no exemption. */
+function registeredInstalls(root: string) {
+  const read = (spec: string) => {
+    const blob = git(["show", `${spec}:_agents/.skill-lock.json`], { cwd: root });
+    if (!blob.ok) return;
+    try {
+      return JSON.parse(blob.stdout).skills;
+    } catch {
+      return;
+    }
+  };
+  const before = read("HEAD") ?? {};
+  const after = read("") ?? {};
+  return new Set(
+    Object.keys(after).filter((name) => {
+      const entry = after[name];
+      return (
+        /^[A-Za-z0-9@][A-Za-z0-9@._-]*$/.test(name) &&
+        entry?.source &&
+        entry?.skillFolderHash &&
+        (entry.skillFolderHash !== before[name]?.skillFolderHash ||
+          entry.updatedAt !== before[name]?.updatedAt)
+      );
+    }),
+  );
 }
 
 export function evaluateGuard(
   root: string,
   files: ChangedFile[],
   limits: GuardSettings,
+  separateInstalls = false,
 ): GuardReport {
+  const installed =
+    separateInstalls && files.some((f) => f.path === "_agents/.skill-lock.json")
+      ? registeredInstalls(root)
+      : new Set<string>();
+  let installBytes = 0;
   let addedFiles = 0;
   let totalBytes = 0;
   const sizes: { path: string; bytes: number }[] = [];
 
   for (const file of files) {
     if (file.kind === "deleted") continue;
-    if (file.kind === "added") addedFiles++;
     let bytes = 0;
     try {
       bytes = fs.statSync(path.join(root, file.path)).size;
     } catch {
-      // Vanished or unreadable: it cannot add weight to the push.
+      throw new Error("Cannot verify a staged file's size");
     }
-    totalBytes += bytes;
     sizes.push({ path: file.path, bytes });
+    const skill = /^_agents\/([^/]+)\//.exec(file.path)?.[1];
+    if (skill && installed.has(skill)) installBytes += bytes;
+    else {
+      if (file.kind === "added") addedFiles++;
+      totalBytes += bytes;
+    }
   }
 
   sizes.sort((a, b) => b.bytes - a.bytes);
@@ -53,7 +94,15 @@ export function evaluateGuard(
   if (totalBytes > limits.maxBytes) reasons.push("bytes");
   if (oversized.length > 0) reasons.push("file");
 
-  return { addedFiles, totalBytes, largest: sizes[0], oversized, reasons };
+  if (installBytes > MAX_INSTALL_BYTES) reasons.push("install");
+  return {
+    addedFiles,
+    totalBytes,
+    largest: sizes[0],
+    oversized,
+    reasons,
+    ...(separateInstalls ? { installBytes } : {}),
+  };
 }
 
 export class LargeChangeError extends Error {
