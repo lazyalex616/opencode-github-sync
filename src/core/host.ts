@@ -40,7 +40,7 @@ function platformTag(): string {
 export function sanitizeAlias(value: string): string {
   const cleaned = value
     .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/[^\p{L}\p{N}\p{M}._-]+/gu, "-")
     .replace(/^-+|-+$/g, "");
   return cleaned || "unknown";
 }

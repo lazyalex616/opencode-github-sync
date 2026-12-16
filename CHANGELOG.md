@@ -2,6 +2,10 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 4.1.1
+
+- Machine aliases now preserve Chinese and Japanese characters so item rules can distinguish devices correctly. (#23)
+
 ## 4.1.0
 
 Upgrade all computers that share the repository before enabling item rules. Older clients do not enforce them. Native scheduling is opt-in and built from source.
